@@ -25,6 +25,20 @@
 - 处理 SELinux（`semanage port` / 端口标签）、ufw、firewalld
 - 重启后单独校验 IPv4 是否真的在监听，再对新端口做一次真实登录验证
 
+## 一键安装（在任意 VPS 上）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/WHVUc5kE/ssh-harden/main/install.sh | sudo bash
+```
+
+安装器会：下载脚本 → `bash -n` 校验 → 打印 sha256 → 把 stdin 接回真实终端后执行
+（避免 `curl | bash` 让脚本的交互问答读到 EOF）。
+
+- 仓库为私有时的等价写法：`GITHUB_TOKEN=ghp_xxx curl -fsSL ... | sudo bash`
+- 只下载不执行：加 `INSTALL_DRY_RUN=1`
+- 先看代码：`curl -fsSL .../main/ssh_harden.sh | less`
+
+
 ## 用法
 
 ```bash

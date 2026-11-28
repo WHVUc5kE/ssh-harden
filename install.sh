@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  ssh-harden 一键安装器
+#  用途：在任意 VPS 上拉取 ssh_harden.sh 并直接执行
+#  用法：curl -fsSL <install.sh 地址> | sudo bash
+#  可选环境变量：
+#      GITHUB_TOKEN  仓库为私有时的访问令牌（public 仓库不用设）
+#      HD_BRANCH     指定分支，默认 main
+# =============================================================================
+
+set -uo pipefail
+
+REPO="WHVUc5kE/ssh-harden"
+BRANCH="${HD_BRANCH:-main}"
+SCRIPT="ssh_harden.sh"
+RAW_BASE="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
+API_BASE="https://api.github.com/repos/${REPO}/contents"
+
+RST=$'\033[0m'; BOLD=$'\033[1m'; CYA=$'\033[36m'; GRN=$'\033[32m'; YEL=$'\033[33m'; RED=$'\033[31m'
+[[ -t 1 ]] || { RST=; BOLD=; CYA=; GRN=; YEL=; RED=; }
+
+say()  { printf '%s\n' "$*"; }
+hl()   { printf '     %s%s%s\n' "${BOLD}${CYA}" "$*" "${RST}"; }
+err()  { printf '%s %s\n' "${RED}[错误]${RST}" "$*" >&2; }
+
+# ---- 必须有 root
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  say "${YEL}[注意]${RST} 该脚本需要 root 权限，正在用 sudo 重新执行..."
+  if command -v sudo >/dev/null 2>&1; then
+    exec sudo -E bash "$0" "$@"
+  else
+    err "没有 sudo，请用 root 登录后执行"; exit 1
+  fi
+fi
+
+# ---- 依赖检查
+for c in curl mktemp; do
+  command -v "$c" >/dev/null 2>&1 || { err "缺少命令：$c（请先安装）"; exit 1; }
+done
+
+TMPDIR_X=$(mktemp -d /tmp/ssh-harden.XXXXXX)
+trap 'rm -rf "$TMPDIR_X"' EXIT
+OUT="$TMPDIR_X/$SCRIPT"
+
+say "${BOLD}ssh-harden 安装器${RST}  →  ${REPO}@${BRANCH}"
+say "临时目录：$TMPDIR_X"
+
+# ---- 下载（三种通道依次尝试）
+fetch_ok=0
+if [[ -n ${GITHUB_TOKEN:-} ]]; then
+  say "使用 GITHUB_TOKEN 通过 API 下载（私有仓库）"
+  if curl -fsSL -H "Authorization: token ${GITHUB_TOKEN}" \
+       -H "Accept: application/vnd.github.raw" \
+       "$API_BASE/$SCRIPT?ref=$BRANCH" -o "$OUT" 2>/dev/null && [[ -s $OUT ]]; then
+    fetch_ok=1
+  fi
+fi
+
+if [[ $fetch_ok -eq 0 ]]; then
+  say "从 raw.githubusercontent.com 下载（需要仓库为 public）"
+  if curl -fsSL --retry 2 --connect-timeout 10 "$RAW_BASE/$SCRIPT" -o "$OUT" 2>/dev/null && [[ -s $OUT ]]; then
+    fetch_ok=1
+  fi
+fi
+
+if [[ $fetch_ok -eq 0 ]] && command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  say "使用已登录的 gh 凭据下载"
+  if gh api -H "Accept: application/vnd.github.raw" \
+       "repos/${REPO}/contents/${SCRIPT}?ref=${BRANCH}" > "$OUT" 2>/dev/null && [[ -s $OUT ]]; then
+    fetch_ok=1
+  fi
+fi
+
+if [[ $fetch_ok -eq 0 ]] && command -v git >/dev/null 2>&1; then
+  say "回退到 git clone"
+  if GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 -b "$BRANCH" \
+       "https://github.com/${REPO}.git" "$TMPDIR_X/repo" 2>/dev/null; then
+    cp "$TMPDIR_X/repo/$SCRIPT" "$OUT" && [[ -s $OUT ]] && fetch_ok=1
+  fi
+fi
+
+if [[ $fetch_ok -eq 0 ]]; then
+  err "下载失败。若仓库是私有的，请先 export GITHUB_TOKEN=ghp_xxx 再执行，或把仓库改为 public"
+  exit 1
+fi
+
+# ---- 完整性校验
+if ! bash -n "$OUT" 2>/dev/null; then
+  err "下载到的脚本语法错误，可能被截断或篡改，已停止"
+  exit 1
+fi
+chmod +x "$OUT"
+say "${GRN}[ OK ]${RST} 已下载并校验：$(wc -l < "$OUT" | tr -d ' ') 行，$(wc -c < "$OUT" | tr -d ' ') 字节"
+if command -v sha256sum >/dev/null 2>&1; then
+  say "     sha256：$(sha256sum "$OUT" | awk '{print $1}')"
+fi
+
+say ""
+say "即将执行 SSH 加固脚本。它会先问端口、密钥强度、私钥口令，"
+say "并在重启前提示你下载私钥。建议另开一个终端做好下载准备。"
+say ""
+say "想先审阅代码，可先中断并用编辑器查看，或直接看："
+hl "curl -fsSL ${RAW_BASE}/${SCRIPT} | less"
+say ""
+
+if [[ ${INSTALL_DRY_RUN:-0} == 1 ]]; then
+  say "${GRN}[ OK ]${RST} dry-run：下载与校验通过，未执行加固脚本"
+  exit 0
+fi
+
+# ---- 交互式执行：把 stdin 接到真实终端，避免 curl|bash 导致问答失效
+if [[ -t 0 ]]; then
+  exec bash "$OUT" "$@"
+elif [[ -c /dev/tty ]] && (exec 3</dev/tty) 2>/dev/null; then
+  exec bash "$OUT" "$@" < /dev/tty
+else
+  err "当前没有可用的终端（stdin 不是 tty）。请改用："
+  hl "sudo bash -c \"\$(curl -fsSL ${RAW_BASE}/install.sh)\""
+  exit 1
+fi
