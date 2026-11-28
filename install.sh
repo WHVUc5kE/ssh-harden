@@ -25,8 +25,15 @@ err()  { printf '%s %s\n' "${RED}[错误]${RST}" "$*" >&2; }
 
 # ---- 必须有 root
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-  say "${YEL}[注意]${RST} 该脚本需要 root 权限，正在用 sudo 重新执行..."
+  say "${YEL}[注意]${RST} 该脚本需要 root 权限。"
+  if [[ ! -r $0 ]]; then
+    # 通过管道执行（curl | bash）时 $0 不可读，无法自我提权
+    err "当前是以管道方式用普通用户执行，请改成："
+    hl "curl -fsSL ${RAW_BASE}/install.sh | sudo bash"
+    exit 1
+  fi
   if command -v sudo >/dev/null 2>&1; then
+    say "正在用 sudo 重新执行..."
     exec sudo -E bash "$0" "$@"
   else
     err "没有 sudo，请用 root 登录后执行"; exit 1
