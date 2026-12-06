@@ -1,5 +1,7 @@
 # ssh_harden.sh
 
+[![verify](https://github.com/WHVUc5kE/ssh-harden/actions/workflows/verify.yml/badge.svg)](https://github.com/WHVUc5kE/ssh-harden/actions/workflows/verify.yml)
+
 一键 SSH 安全加固脚本（Linux / systemd），已在 Ubuntu 26.10 实体机上端到端验证。
 
 > ⚠️ **改脚本必做**：只要动了 `ssh_harden.sh`，提交前必须跑 `./bump-sha256.sh` 同步 `install.sh` 里的 `EXPECTED_SHA256`，否则所有人一键安装都会被哈希校验拦住。提交前自查：`./bump-sha256.sh --check`（不同步退出码为 1）。
