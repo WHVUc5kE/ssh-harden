@@ -5,6 +5,7 @@
 #  发版流程：
 #      vim ssh_harden.sh          # 改脚本
 #      ./bump-sha256.sh           # 同步哈希（会打印旧值 → 新值）
+#      ./bump-sha256.sh --check   # 只检查是否同步（提交前 / CI 用，不同步则退出码 1）
 #      git commit -am "..." && git push
 # =============================================================================
 set -euo pipefail
@@ -22,6 +23,18 @@ else
 fi
 
 OLD=$(grep -E '^EXPECTED_SHA256=' install.sh | head -1 | sed -E 's/^EXPECTED_SHA256="?([^"]*)"?/\1/')
+
+if [[ ${1:-} == "--check" ]]; then
+  if [[ $OLD == "$SUM" ]]; then
+    echo "哈希一致：$SUM"
+    exit 0
+  fi
+  echo "哈希未同步！"
+  echo "  install.sh 里：${OLD:-<空>}"
+  echo "  ssh_harden.sh：$SUM"
+  echo "提交前请跑 ./bump-sha256.sh"
+  exit 1
+fi
 
 if [[ $OLD == "$SUM" ]]; then
   echo "已是最新：$SUM"

@@ -2,6 +2,8 @@
 
 一键 SSH 安全加固脚本（Linux / systemd），已在 Ubuntu 26.10 实体机上端到端验证。
 
+> ⚠️ **改脚本必做**：只要动了 `ssh_harden.sh`，提交前必须跑 `./bump-sha256.sh` 同步 `install.sh` 里的 `EXPECTED_SHA256`，否则所有人一键安装都会被哈希校验拦住。提交前自查：`./bump-sha256.sh --check`（不同步退出码为 1）。
+
 ## 功能
 
 0. **可选新建专用运维账号**：建号 + 加入 `sudo`/`wheel` + 免密 sudo（`visudo` 校验）+ 锁口令，让「关掉 root 直连」之后还有明确的登录入口
@@ -90,7 +92,14 @@ curl -fsSL https://raw.githubusercontent.com/WHVUc5kE/ssh-harden/main/install.sh
 改完脚本记得同步哈希，仓库里带了小工具：
 
 ```bash
-./bump-sha256.sh      # 把 install.sh 的 EXPECTED_SHA256 更新为当前 ssh_harden.sh 的哈希
+./bump-sha256.sh            # 把 install.sh 的 EXPECTED_SHA256 更新为当前 ssh_harden.sh 的哈希
+./bump-sha256.sh --check    # 只检查，未同步则以退出码 1 结束（适合放进提交前检查 / CI）
+```
+
+改脚本忘同步 → 装的人会看到：
+
+```
+[错误] sha256 与发布值不一致，可能被篡改、被 CDN 截断，或仓库已更新但常量没同步
 ```
 
 ## 用法
