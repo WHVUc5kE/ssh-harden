@@ -3,14 +3,20 @@
 #  ssh_harden.sh —— 一键 SSH 安全加固（全交互式，每步明细实时打印）
 #
 #  实现的功能：
+#    0) 可选：新建专用运维账号（建号 + 加入 sudo/wheel + 免密 sudo + 锁口令），
+#       让「关掉 root 直连」之后还有明确的登录入口
 #    1) 修改 SSH 端口（交互输入；直接回车 = 自动挑一个空闲随机端口）
 #    2) 改为仅允许公钥登录
-#    3) 禁用密码登录（含 keyboard-interactive / 空密码）
+#    3) 禁用密码登录（含 keyboard-interactive / 空密码），并可彻底禁用密码：
+#       锁定账号系统口令 + sudo 免密，使密码在任何通道都不可用
+#    3.1) 登录账号不是 root 时，直接关闭 root 远程登录（PermitRootLogin no）
 #    4) 每一步的执行明细、命令、结果都打印到屏幕
 #    5) 生成密钥对时交互询问强度（回车默认 2048），询问私钥口令（回车随机生成）
 #       生成后当场用这把密钥发起一次真实登录验证
 #    6) 把私钥以“屏幕明文 + base64 + scp 命令”三种方式交给你保存
 #       最后打印端口 / 口令 / 连接命令，确认后重启 sshd
+#    7) 自动封禁暴力破解：同一 IP 在 N 秒内失败 M 次就用防火墙丢包（时间/次数/时长均可交互设置，
+#       默认 5 分钟内失败 5 次封禁 60 分钟；白名单、在线会话、当前登录 IP 永不封）
 #
 #  安全设计：
 #    * 改配置前完整备份，并生成一键回滚脚本
@@ -57,9 +63,24 @@ ask_yes_no() { # $1=提示 $2=默认值(y/n)
   [[ $ans =~ ^[Yy] ]]
 }
 
+ask_yn() { # $1=提示 $2=默认值 $3=非交互模式取值用的环境变量名（非交互时不占用答题文件）
+  local ans v
+  if [[ ${HD_NONINTERACTIVE:-0} == 1 ]]; then
+    v=${!3:-$2}
+    info "[非交互] $1 → ${v}"
+    [[ $v =~ ^[Yy] ]]
+    return
+  fi
+  read -r -p "     $1 [${2}]: " ans || true
+  ans=${ans:-$2}
+  [[ $ans =~ ^[Yy] ]]
+}
+
 # ---------------------------------------------------------------- 非交互模式
 # HD_NONINTERACTIVE=1 时不再等待键盘输入，改从一个临时答题文件读，便于远程/批量执行。
 # 可用环境变量：HD_TARGET_USER / HD_PORT / HD_BITS / HD_PASSPHRASE / HD_SHRED_KEY
+#               HD_BAN(y/n) / HD_BAN_WINDOW_MIN / HD_BAN_THRESHOLD / HD_BAN_TIME_MIN
+#               HD_SUDO_NOPASSWD / HD_LOCK_PASSWORD / HD_LOCK_ROOT_PASSWORD / HD_CLOSE_ROOT_NO_SUDO
 NI_ANSFILE=""
 if [[ ${HD_NONINTERACTIVE:-0} == 1 ]]; then
   NI_ANSFILE=$(mktemp)
@@ -71,11 +92,17 @@ if [[ ${HD_NONINTERACTIVE:-0} == 1 ]]; then
     printf '%s\n' "${HD_PASSPHRASE:-}"           # 4 口令（空=随机生成）
     printf '%s\n' "${HD_PASSPHRASE:-}"           # 5 口令确认
     printf 'y\n'                                 # 6 确认继续
-    printf 'y\n'                                 # 7 已保存私钥（由执行方自行保证）
-    printf 'y\n'                                 # 8 「按回车继续」占位，正常走不到
-    printf 'y\n'                                 # 9 重启
-    printf '%s\n' "${HD_SHRED_KEY:+y}"           # 10 是否删除私钥副本（空=n）
-    printf 'n\n'                                 # 11 兜底，避免 EOF 回落到默认值
+    printf '%s\n' "${HD_BAN:-y}"                 # 7 是否安装自动封禁（空=y）
+    if [[ ${HD_BAN:-y} =~ ^[Yy] ]]; then
+      printf '%s\n' "${HD_BAN_WINDOW_MIN:-5}"    # 8 统计窗口（分钟）
+      printf '%s\n' "${HD_BAN_THRESHOLD:-5}"     # 9 失败次数阈值
+      printf '%s\n' "${HD_BAN_TIME_MIN:-60}"     # 10 封禁时长（分钟）
+    fi
+    printf 'y\n'                                 # 11 已保存私钥（由执行方自行保证）
+    printf 'y\n'                                 # 12 「按回车继续」占位，正常走不到
+    printf 'y\n'                                 # 13 重启
+    printf '%s\n' "${HD_SHRED_KEY:+y}"           # 14 是否删除私钥副本（空=n）
+    printf 'n\n'                                 # 15 兜底，避免 EOF 回落到默认值
   } > "$NI_ANSFILE"
   exec 0< "$NI_ANSFILE"
   trap 'rm -f "$NI_ANSFILE"' EXIT
@@ -219,20 +246,158 @@ hr
 # ---------------------------------------------------------------- 1. 交互收集参数
 step "交互收集参数"
 
-# 1.1 目标用户：优先 sudo 的那个登录用户，这样密钥生成在他自己的 home 里，SFTP 能直接下载
+# 1.1 专用运维账号：先列现有账号，再决定要不要新建（关掉 root 直连后，它就是唯一入口）
+info "关掉 root 直连后，登录就靠一个普通账号，先确认用哪个"
+_found_user=0
+while IFS=: read -r _u _p _uid _g _c _h _sh; do
+  [[ $_uid =~ ^[0-9]+$ ]] || continue
+  (( 10#$_uid >= 1000 && 10#$_uid < 65534 )) || continue
+  [[ $_sh == *nologin* || $_sh == */false ]] && continue
+  if id -nG "$_u" 2>/dev/null | tr ' ' '\n' | grep -qwE 'sudo|wheel|admin'; then
+    info "  - ${_u}（家目录 ${_h}，可 sudo）"
+    [[ -z ${_first_sudo_user:-} ]] && _first_sudo_user=$_u
+  else
+    info "  - ${_u}（家目录 ${_h}，无 sudo 权限）"
+  fi
+  _found_user=1
+done < /etc/passwd
+(( _found_user )) || info "  （没有普通账号，只有 root）"
+
+NEWNAME=""
+USER_JUST_CREATED=0
+if (( _found_user )); then _def_create=n; else _def_create=y; fi
+
+if [[ ${HD_NONINTERACTIVE:-0} == 1 ]]; then
+  if [[ -n ${HD_NEW_USER:-} ]]; then
+    NEWNAME=${HD_NEW_USER}
+    info "[非交互] 按 HD_NEW_USER 建号：${NEWNAME}"
+  else
+    info "[非交互] 未指定 HD_NEW_USER，不新建账号"
+  fi
+elif ask_yn "现在新建一个专用账号（只给它密钥，不给 root 直连）？" "$_def_create" HD_CREATE_USER; then
+  while true; do
+    IN_NEW=""
+    read -r -p "     新账号用户名（小写字母开头，直接回车=ops）: " IN_NEW || true
+    IN_NEW=${IN_NEW:-ops}
+    if [[ ! $IN_NEW =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+      err "只允许小写字母/数字/下划线/短横线，且以字母或下划线开头"; continue
+    fi
+    if getent passwd "$IN_NEW" >/dev/null 2>&1; then
+      err "账号 $IN_NEW 已经存在，换个名字（或选择不新建、直接用现有账号）"; continue
+    fi
+    NEWNAME=$IN_NEW
+    break
+  done
+fi
+
+if [[ -n $NEWNAME ]]; then
+  if getent passwd "$NEWNAME" >/dev/null 2>&1; then
+    warn "账号 ${NEWNAME} 已存在，直接使用（不改动它的口令和 sudo 配置）"
+  else
+    _shell=/bin/bash
+    [[ -x /bin/bash ]] || _shell=/bin/sh
+    _errf=$(mktemp)
+    if useradd -m -s "$_shell" -c "SSH operator" "$NEWNAME" 2>"$_errf"; then
+      ok "已创建账号 ${NEWNAME}"
+      USER_JUST_CREATED=1
+    else
+      err "创建账号失败，useradd 报错："
+      sed 's/^/       /' "$_errf" >&2
+      rm -f "$_errf"
+      die "建号失败，脚本未做其他修改"
+    fi
+    rm -f "$_errf"
+  fi
+
+  NEWNAME_HOME=$(getent passwd "$NEWNAME" | cut -d: -f6)
+  if [[ -z ${NEWNAME_HOME:-} || ! -d $NEWNAME_HOME ]]; then
+    NEWNAME_HOME=${NEWNAME_HOME:-/home/${NEWNAME}}
+    warn "家目录不存在，已创建：${NEWNAME_HOME}"
+    mkdir -p "$NEWNAME_HOME"
+    chown "$NEWNAME:$(id -gn "$NEWNAME")" "$NEWNAME_HOME" 2>/dev/null || true
+    chmod 755 "$NEWNAME_HOME" 2>/dev/null || true
+  fi
+
+  if id -nG "$NEWNAME" 2>/dev/null | tr ' ' '\n' | grep -qwE 'sudo|wheel|admin'; then
+    ok "${NEWNAME} 已在 sudo/wheel 组"
+  else
+    for _g in sudo wheel admin; do
+      if getent group "$_g" >/dev/null 2>&1; then
+        if usermod -aG "$_g" "$NEWNAME" 2>/dev/null; then
+          ok "已把 ${NEWNAME} 加入 ${_g} 组"
+          break
+        fi
+      fi
+    done
+    id -nG "$NEWNAME" 2>/dev/null | tr ' ' '\n' | grep -qwE 'sudo|wheel|admin' \
+      || warn "本机没有 sudo/wheel 组（或加入失败），提权将只依赖下面的 sudoers 文件"
+  fi
+
+  if [[ $USER_JUST_CREATED -eq 1 ]]; then
+    _sf="/etc/sudoers.d/90-ssh-keyonly-${NEWNAME}"
+    printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$NEWNAME" >"$_sf"
+    chmod 440 "$_sf"
+    if visudo -cf "$_sf" >/dev/null 2>&1; then
+      ok "已配置 sudo 免密：${_sf}（新账号没有口令，免密是唯一提权方式）"
+    else
+      rm -f "$_sf"
+      warn "sudoers 语法校验失败，已删除该文件；请手动给 ${NEWNAME} 配提权，否则它管理不了机器"
+    fi
+    passwd -l "$NEWNAME" >/dev/null 2>&1 && ok "已锁定 ${NEWNAME} 的系统口令（useradd 默认无可用口令）"
+  fi
+
+  if command -v sudo >/dev/null 2>&1; then
+    if sudo -l -U "$NEWNAME" >/dev/null 2>&1; then
+      ok "提权自检通过：sudo -l -U ${NEWNAME} 能读到规则"
+    else
+      warn "提权自检未通过，请确认 sudo 配置：sudo -l -U ${NEWNAME}"
+    fi
+  fi
+  info "该账号还没有公钥，紧接着就会为它生成密钥并写入 authorized_keys"
+fi
+
+# 1.1b 目标用户
 if [[ -n ${TARGET_USER:-} ]]; then
   DEFAULT_USER=$TARGET_USER
+elif [[ -n ${NEWNAME:-} ]]; then
+  DEFAULT_USER=$NEWNAME
 elif [[ -n ${SUDO_USER:-} && ${SUDO_USER} != "root" ]]; then
   DEFAULT_USER=$SUDO_USER
+elif [[ -n ${_first_sudo_user:-} ]]; then
+  DEFAULT_USER=$_first_sudo_user
 else
   DEFAULT_USER=root
 fi
-read -r -p "     为哪个用户配置密钥登录？[${DEFAULT_USER}]: " TARGET_USER_IN || true
-TARGET_USER=${TARGET_USER_IN:-$DEFAULT_USER}
+if [[ -n ${NEWNAME:-} && -z ${TARGET_USER:-} ]]; then
+  TARGET_USER=$NEWNAME
+  info "沿用刚创建的账号 ${TARGET_USER}，跳过选择"
+else
+  read -r -p "     为哪个用户配置密钥登录？[${DEFAULT_USER}]: " TARGET_USER_IN || true
+  TARGET_USER=${TARGET_USER_IN:-$DEFAULT_USER}
+fi
 getent passwd "$TARGET_USER" >/dev/null || die "用户 $TARGET_USER 不存在"
 TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
 TARGET_GROUP=$(id -gn "$TARGET_USER")
 info "目标用户：${TARGET_USER}（家目录 ${TARGET_HOME}）"
+# root 远程登录策略：只要登录账号不是 root，就彻底关掉 root 远程登录
+if [[ $TARGET_USER == root ]]; then
+  ROOT_LOGIN_VALUE=prohibit-password
+  warn "目标用户是 root：无法再关闭 root 远程登录，只能是「root 仅密钥」"
+else
+  ROOT_LOGIN_VALUE=no
+  # 关闭 root 远程登录后，必须有一个能提权的账号，否则管理权就只剩控制台了
+  if id -nG "$TARGET_USER" 2>/dev/null | tr ' ' '\n' | grep -qwE 'sudo|wheel|admin'; then
+    ok "${TARGET_USER} 在 sudo/wheel 组：关掉 root 远程登录后仍能提权"
+  else
+    warn "${TARGET_USER} 不在 sudo/wheel 组，关掉 root 远程登录后，SSH 上就再也拿不到 root 权限"
+    if ask_yn "仍然关闭 root 远程登录吗？（不关则保留 root 仅密钥登录）" "n" HD_CLOSE_ROOT_NO_SUDO; then
+      warn "已按你的选择关闭 root 远程登录，请自行保证还有别的提权途径"
+    else
+      ROOT_LOGIN_VALUE=prohibit-password
+      warn "已改为保留 root 仅密钥登录（PermitRootLogin prohibit-password）"
+    fi
+  fi
+fi
 info "私钥将生成在：${TARGET_HOME}/ssh_key_<主机名>，属主为 ${TARGET_USER}，可直接用 ${TARGET_USER} 登录 SFTP 下载"
 
 # 1.2 端口
@@ -377,8 +542,14 @@ hr
 info "即将执行："
 info "  1) 备份 SSH 配置到 ${BOLD}/root/ssh-hardening-backup-<时间戳>${RST}"
 info "  2) 为用户 ${TARGET_USER} 生成 RSA ${BITS} 位密钥对（带口令）"
-info "  3) 把 SSH 端口改为 ${NEW_PORT}，开启仅公钥登录，关闭密码登录"
-info "  4) 用新密钥在新端口做一次真实登录验证，通过后重启 ${SVC_NAME}"
+info "  3) 把 SSH 端口改为 ${NEW_PORT}，仅公钥登录，关闭密码与键盘交互式登录"
+if [[ $ROOT_LOGIN_VALUE == no ]]; then
+  info "  4) 彻底禁止 root 远程登录（PermitRootLogin no）"
+else
+  info "  4) root 仅允许密钥登录（因为目标用户就是 root）"
+fi
+info "  5) 锁定系统口令 + 配置 sudo 免密：密码在任何通道都不可用"
+info "  6) 用新密钥在新端口做一次真实登录验证，通过后重启 ${SVC_NAME}"
 hr
 ask_yes_no "确认继续？" "y" || die "已取消，未做任何修改"
 
@@ -410,6 +581,17 @@ rm -rf "$SSHD_DROPIN_DIR"
 cp -a "$BACKUP_DIR/sshd_config.d" "$SSHD_DROPIN_DIR"
 EOF
 fi
+# 恢复被锁定的账号口令、撤销 sudo 免密
+cat >> "$BACKUP_DIR/restore.sh" <<EOF
+for f in "$BACKUP_DIR"/shadow.*; do
+  [ -e "\$f" ] || continue
+  u=\${f##*/}; u=\${u#shadow.}
+  echo "[*] 恢复账号 \$u 的口令哈希"
+  usermod -p "\$(cat "\$f")" "\$u" 2>/dev/null || true
+done
+rm -f /etc/sudoers.d/90-ssh-keyonly-*
+EOF
+
 if [[ $SOCKET_ACTIVATED -eq 1 ]]; then
   # socket 激活模式下，端口由 ssh.socket 决定：必须撤掉覆盖并重启 ssh.socket，只 restart service 是没用的
   cat >> "$BACKUP_DIR/restore.sh" <<EOF
@@ -427,6 +609,13 @@ systemctl restart ${SVC_NAME} 2>/dev/null || service ${SVC_NAME} restart
 EOF
 fi
 cat >> "$BACKUP_DIR/restore.sh" <<'EOF'
+if [ -x /usr/local/sbin/ssh-ban ]; then
+  echo "[*] 卸载自动封禁 ssh-ban"
+  /usr/local/sbin/ssh-ban uninstall >/dev/null 2>&1 || true
+fi
+rm -f /etc/systemd/system/ssh-ban.service
+rm -rf /etc/ssh-ban /var/lib/ssh-ban
+systemctl daemon-reload 2>/dev/null || true
 echo "[*] 已回滚，当前监听："
 ss -ltnp 2>/dev/null | grep -E 'sshd' || true
 EOF
@@ -536,7 +725,7 @@ BLOCK=$(mktemp)
   fi
   supports_opt maxauthtries                && echo "MaxAuthTries 3"
   if supports_opt permitrootlogin; then
-    echo "PermitRootLogin prohibit-password"
+    echo "PermitRootLogin ${ROOT_LOGIN_VALUE}"
   fi
   supports_opt authenticationmethods      && echo "AuthenticationMethods publickey"
   supports_opt strictmodes                && echo "StrictModes yes"
@@ -558,7 +747,7 @@ insert_block() { # $1=目标文件 $2=块文件
   fi
 }
 
-cmd "写入配置块（Port ${NEW_PORT} / Pubkey yes / Password no / PermitRootLogin prohibit-password）"
+cmd "写入配置块（Port ${NEW_PORT} / Pubkey yes / Password no / PermitRootLogin ${ROOT_LOGIN_VALUE}）"
 insert_block "$SSHD_MAIN" "$BLOCK"
 
 # 再写一份 drop-in（优先级最高，防止 cloud-init 等后续把 PasswordAuthentication yes 写回来）
@@ -782,7 +971,937 @@ fi
 
 warn "云服务器请额外确认「安全组 / 网络 ACL」已放通 ${NEW_PORT}/tcp，否则从外网仍然连不上"
 
-# ---------------------------------------------------------------- 8. 私钥交付
+# ---------------------------------------------------------------- 8. 暴力破解自动封禁
+step "自动封禁暴力破解（同一 IP 在窗口内失败够次数就拉黑）"
+
+BAN_ENABLED=0
+BAN_WINDOW_MIN=5
+BAN_THRESHOLD=5
+BAN_TIME_MIN=60
+BAN_BACKEND=""
+
+warn "公网服务器每天都在被字典撞端口：换端口 + 禁密码只能挡掉一部分，剩下的靠自动封禁"
+info "原理：盯着 sshd 日志统计「同一源 IP 最近 N 秒内的认证失败次数」，达标就用防火墙丢包"
+info "默认策略：5 分钟内失败 5 次 → 封禁 60 分钟（全部直接回车即用默认值）"
+info "已登录的会话、本机回环、你当前的登录 IP 永远不封，避免把你自己关在门外"
+echo
+
+if ask_yes_no "安装自动封禁吗？" "y"; then
+  BAN_ENABLED=1
+fi
+
+if [[ $BAN_ENABLED -eq 1 ]]; then
+  while true; do
+    IN_W=""
+    read -r -p "     统计时间窗口（单位分钟，直接回车=5）: " IN_W || true
+    IN_W=${IN_W//[[:space:]]/}
+    if [[ -z $IN_W ]]; then BAN_WINDOW_MIN=5; break; fi
+    if [[ $IN_W =~ ^[0-9]+$ ]] && (( 10#$IN_W >= 1 && 10#$IN_W <= 1440 )); then
+      BAN_WINDOW_MIN=$((10#$IN_W)); break
+    fi
+    err "请输入 1-1440 之间的整数（分钟）"
+  done
+  ok "时间窗口：${BAN_WINDOW_MIN} 分钟"
+
+  while true; do
+    IN_N=""
+    read -r -p "     窗口内失败多少次就封禁（直接回车=5）: " IN_N || true
+    IN_N=${IN_N//[[:space:]]/}
+    if [[ -z $IN_N ]]; then BAN_THRESHOLD=5; break; fi
+    if [[ $IN_N =~ ^[0-9]+$ ]] && (( 10#$IN_N >= 1 && 10#$IN_N <= 1000 )); then
+      BAN_THRESHOLD=$((10#$IN_N)); break
+    fi
+    err "请输入 1-1000 之间的整数"
+  done
+  ok "触发阈值：${BAN_THRESHOLD} 次失败"
+
+  while true; do
+    IN_T=""
+    read -r -p "     封禁多久（单位分钟，直接回车=60）: " IN_T || true
+    IN_T=${IN_T//[[:space:]]/}
+    if [[ -z $IN_T ]]; then BAN_TIME_MIN=60; break; fi
+    if [[ $IN_T =~ ^[0-9]+$ ]] && (( 10#$IN_T >= 1 && 10#$IN_T <= 43200 )); then
+      BAN_TIME_MIN=$((10#$IN_T)); break
+    fi
+    err "请输入 1-43200 之间的整数（分钟）"
+  done
+  ok "封禁时长：${BAN_TIME_MIN} 分钟"
+
+  if (( BAN_THRESHOLD <= 2 )) && (( BAN_WINDOW_MIN >= 30 )); then
+    warn "阈值 ${BAN_THRESHOLD} 次 / ${BAN_WINDOW_MIN} 分钟偏严：自己手抖敲错两次也可能被自己的规则挡一会儿"
+  fi
+
+  # 选后端：nftables 优先（独立表、优先级更早，与 ufw/firewalld 共存），其次 iptables，最后 firewalld
+  if command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1; then
+    BAN_BACKEND=nft
+  elif command -v iptables >/dev/null 2>&1 && iptables -w -L -n >/dev/null 2>&1; then
+    BAN_BACKEND=iptables
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    BAN_BACKEND=firewalld
+  fi
+  if [[ -z $BAN_BACKEND ]]; then
+    warn "没找到可用的封禁后端（nftables / iptables / firewalld 都不可用），本次跳过自动封禁"
+    info "装一个再来：apt/dnf install nftables   （装完可以重跑本脚本，或手动执行 ssh-ban test 自检）"
+    BAN_ENABLED=0
+  fi
+fi
+
+if [[ $BAN_ENABLED -eq 1 ]]; then
+  BAN_CONF_DIR=/etc/ssh-ban
+  BAN_STATE_DIR=/var/lib/ssh-ban
+  BAN_BIN=/usr/local/sbin/ssh-ban
+  BAN_UNIT_PATH=/etc/systemd/system/ssh-ban.service
+  BAN_WINDOW_SEC=$((BAN_WINDOW_MIN * 60))
+  BAN_TIME_SEC=$((BAN_TIME_MIN * 60))
+
+  mkdir -p "$BAN_CONF_DIR" "$BAN_STATE_DIR" || die "创建 ${BAN_CONF_DIR} 失败"
+  chmod 755 "$BAN_CONF_DIR" "$BAN_STATE_DIR"
+
+  # --- 策略配置
+  cat > "${BAN_CONF_DIR}/ssh-ban.conf" <<EOF
+# ssh-ban 策略配置（改完 systemctl restart ssh-ban 生效）
+# 窗口（秒）/ 阈值（次）/ 封禁时长（秒）/ 监听的 SSH 端口 / 扫描间隔（秒）
+WINDOW=${BAN_WINDOW_SEC}
+THRESHOLD=${BAN_THRESHOLD}
+BANTIME=${BAN_TIME_SEC}
+SSH_PORT=${NEW_PORT}
+SCAN_INTERVAL=15
+EOF
+  chmod 644 "${BAN_CONF_DIR}/ssh-ban.conf"
+  ok "已写入策略配置 ${BAN_CONF_DIR}/ssh-ban.conf"
+
+  # --- 白名单：回环 + 当前登录的对端 IP（绝不能被自己封掉）
+  declare -a CLIENT_IPS=()
+  if [[ -n ${SSH_CONNECTION:-} ]]; then
+    # shellcheck disable=SC2086
+    set -- ${SSH_CONNECTION}
+    [[ -n ${1:-} ]] && CLIENT_IPS+=("$1")
+  fi
+  if [[ -n ${SSH_CLIENT:-} ]]; then
+    # shellcheck disable=SC2086
+    set -- ${SSH_CLIENT}
+    [[ -n ${1:-} ]] && CLIENT_IPS+=("$1")
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    while IFS= read -r _peer; do
+      [[ -n $_peer ]] && CLIENT_IPS+=("$_peer")
+    done < <(ss -Htn state established "( sport = :${OLD_PORT} or sport = :${NEW_PORT} )" 2>/dev/null |
+      awk '{print $4}' | sed -E 's/^\[?([0-9A-Fa-f:.]+)\]?:[0-9]+$/\1/' | sort -u)
+  fi
+
+  {
+    echo "# ssh-ban 白名单：每行一个 IP 或 CIDR，命中的地址永远不会被封禁"
+    echo "# 回环 + 安装时正在登录的客户端 IP 已自动加入"
+    echo "127.0.0.1"
+    echo "::1"
+    [[ ${#CLIENT_IPS[@]} -gt 0 ]] && printf '%s\n' "${CLIENT_IPS[@]}" | awk '!seen[$0]++'
+    echo "# 需要放行整段内网可以取消注释（注意：内网机器被入侵时也能绕过封禁）"
+    echo "# 192.168.0.0/16"
+    echo "# 10.0.0.0/8"
+    echo "# 172.16.0.0/12"
+  } > "${BAN_CONF_DIR}/whitelist.conf"
+  chmod 644 "${BAN_CONF_DIR}/whitelist.conf"
+  CLIENT_IPS_STR=""
+  if (( ${#CLIENT_IPS[@]} > 0 )); then CLIENT_IPS_STR="${CLIENT_IPS[*]}"; fi
+  ok "已写入白名单 ${BAN_CONF_DIR}/whitelist.conf（含当前登录 IP：${CLIENT_IPS_STR:-仅回环}）"
+
+  # --- 主体程序
+  cat > "$BAN_BIN" <<'SSHBAN_SCRIPT_EOF'
+#!/usr/bin/env bash
+# =============================================================================
+#  ssh-ban —— SSH 暴力破解自动封禁（由 ssh_harden.sh 安装）
+#
+#  原理：周期性地统计 sshd 日志中「同一源 IP 在最近 WINDOW 秒内的认证失败次数」，
+#        达到 THRESHOLD 次就用 nftables / iptables / firewalld 丢包封禁 BANTIME 秒。
+#        只做丢包，不改 sshd 配置；到期自动解封；服务重启后从状态文件恢复。
+#
+#  用法：
+#    ssh-ban status           查看策略、后端、日志源、当前封禁
+#    ssh-ban list             列出被封禁的 IP 和剩余时间
+#    ssh-ban check            立刻扫一次，打印窗口内各 IP 失败次数（只报告不封禁）
+#    ssh-ban scan             立刻执行一次真正的封禁扫描
+#    ssh-ban ban <IP> [秒]    手动封禁
+#    ssh-ban unban <IP>       手动解封
+#    ssh-ban unban-all        清空所有封禁
+#    ssh-ban test             后端自检（用保留地址 192.0.2.1 演练封禁/解封）
+#    ssh-ban uninstall        卸载本工具（停服务、删文件、清空规则）
+#    ssh-ban run              守护进程（systemd 用，前台运行）
+# =============================================================================
+set -uo pipefail
+
+CONF=${SSH_BAN_CONF:-/etc/ssh-ban/ssh-ban.conf}
+WHITELIST_FILE=${SSH_BAN_WHITELIST:-/etc/ssh-ban/whitelist.conf}
+STATE_DIR=${SSH_BAN_STATE:-/var/lib/ssh-ban}
+DB=$STATE_DIR/bans.db
+LOG=${SSH_BAN_LOG:-/var/log/ssh-ban.log}
+BIN=${SSH_BAN_BIN:-/usr/local/sbin/ssh-ban}
+
+# 默认策略（配置文件可覆盖）：5 分钟内 5 次失败 → 封禁 1 小时
+WINDOW=300
+THRESHOLD=5
+BANTIME=3600
+SSH_PORT=22
+SCAN_INTERVAL=15
+JOURNAL_SELECTOR=""
+
+# shellcheck disable=SC1090
+[[ -r $CONF ]] && . "$CONF"
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+[[ -f $DB ]] || : > "$DB" 2>/dev/null || true
+
+# ---------------------------------------------------------------- 基础
+now() { date +%s; }
+
+log() {
+  local line
+  line="$(date '+%F %T') $*"
+  printf '%s\n' "$line" >>"$LOG" 2>/dev/null || true
+  command -v logger >/dev/null 2>&1 && logger -t ssh-ban -- "$*" 2>/dev/null || true
+}
+
+is_v6() { [[ $1 == *:* ]]; }
+
+human_secs() {
+  local s=$1
+  if (( s >= 86400 )); then printf '%d天%d小时' $((s / 86400)) $((s % 86400 / 3600))
+  elif (( s >= 3600 )); then printf '%d小时%d分' $((s / 3600)) $((s % 3600 / 60))
+  elif (( s >= 60 )); then printf '%d分%d秒' $((s / 60)) $((s % 60))
+  else printf '%d秒' "$s"; fi
+}
+
+# ---------------------------------------------------------------- 白名单
+WHITELIST=()
+load_whitelist() {
+  WHITELIST=(127.0.0.1 ::1)
+  local l
+  [[ -r $WHITELIST_FILE ]] || return 0
+  local e dup
+  while IFS= read -r l || [[ -n $l ]]; do
+    l=${l%%#*}
+    l=${l//[[:space:]]/}
+    [[ -n $l ]] || continue
+    dup=0
+    for e in "${WHITELIST[@]}"; do [[ $e == "$l" ]] && { dup=1; break; }; done
+    (( dup )) || WHITELIST+=("$l")
+  done <"$WHITELIST_FILE"
+}
+
+cidr_hit() { # $1=ip $2=ip 或 CIDR
+  local ip=$1 c=$2 pfx base
+  [[ $c == "$ip" ]] && return 0
+  [[ $c != */* ]] && return 1
+  pfx=${c#*/}
+  base=${c%/*}
+  [[ $pfx =~ ^[0-9]+$ ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$ip" "$c" <<'PY' >/dev/null 2>&1
+import sys, ipaddress
+try:
+    a = ipaddress.ip_address(sys.argv[1].split('%')[0])
+    n = ipaddress.ip_network(sys.argv[2], strict=False)
+    sys.exit(0 if a in n else 1)
+except Exception:
+    sys.exit(1)
+PY
+    return $?
+  fi
+  # 无 python3：只处理 IPv4 前缀
+  is_v6 "$ip" && { is_v6 "$base" || return 1; }
+  awk -v ip="$ip" -v net="$base" -v pfx="$pfx" 'BEGIN{
+    if (split(ip,a,".")!=4 || split(net,b,".")!=4) exit 1
+    n=0; m=0
+    for(i=1;i<=4;i++){ n=n*256+a[i]; m=m*256+b[i] }
+    blk=2^(32-pfx); if (blk<1) blk=1
+    exit (int(n/blk)==int(m/blk)) ? 0 : 1
+  }'
+}
+
+ESTAB_PEERS=""
+cache_estab() { # 当前已登录的 SSH 会话对端，绝不能封（避免把自己关在门外）
+  ESTAB_PEERS=""
+  command -v ss >/dev/null 2>&1 || return 0
+  ESTAB_PEERS=$(ss -Htn state established "( sport = :${SSH_PORT} )" 2>/dev/null |
+    awk '{print $4}' |
+    sed -E 's/^\[?([0-9A-Fa-f:.]+)\]?:[0-9]+$/\1/' | sort -u) || ESTAB_PEERS=""
+}
+
+is_whitelisted() {
+  local ip=$1 c
+  [[ $ip == 127.* || $ip == "::1" ]] && return 0
+  for c in ${WHITELIST[@]+"${WHITELIST[@]}"}; do
+    cidr_hit "$ip" "$c" && return 0
+  done
+  [[ -n $ESTAB_PEERS ]] && grep -qxF -- "$ip" <<<"$ESTAB_PEERS" && return 0
+  return 1
+}
+
+# ---------------------------------------------------------------- 封禁后端
+BACKEND=""
+detect_backend() {
+  BACKEND=""
+  if [[ -n ${SSH_BAN_BACKEND:-} ]]; then BACKEND=$SSH_BAN_BACKEND; return 0; fi
+  if command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1; then
+    BACKEND=nft
+  elif command -v iptables >/dev/null 2>&1 && iptables -w -L -n >/dev/null 2>&1; then
+    BACKEND=iptables
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    BACKEND=firewalld
+  fi
+  [[ -n $BACKEND ]]
+}
+
+ensure_infra() {
+  case $BACKEND in
+    nft) nft_init ;;
+    iptables) ipt_init ;;
+    firewalld) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# ---- nftables：独立表 inet sshban，hook priority -200，早于 ufw/firewalld 的规则
+nft_init() {
+  nft list table inet sshban >/dev/null 2>&1 && return 0
+  nft add table inet sshban || return 1
+  nft 'add chain inet sshban input { type filter hook input priority -200 ; policy accept ; }' || return 1
+  nft 'add set inet sshban banned4 { type ipv4_addr ; flags timeout ; }' || return 1
+  nft 'add set inet sshban banned6 { type ipv6_addr ; flags timeout ; }' || return 1
+  nft add rule inet sshban input ip saddr @banned4 counter drop || return 1
+  nft add rule inet sshban input ip6 saddr @banned6 counter drop || return 1
+  return 0
+}
+nft_set_of() { if is_v6 "$1"; then echo banned6; else echo banned4; fi; }
+nft_ban() {
+  local ip=$1 t=$2 s
+  s=$(nft_set_of "$ip")
+  nft add element inet sshban "$s" "{ $ip timeout ${t}s }" 2>/dev/null
+}
+nft_unban() {
+  local ip=$1 s
+  s=$(nft_set_of "$ip")
+  nft delete element inet sshban "$s" "{ $ip }" 2>/dev/null || true
+}
+nft_banned() {
+  local ip=$1 s
+  s=$(nft_set_of "$ip")
+  nft list set inet sshban "$s" 2>/dev/null | grep -qF -- "$ip"
+}
+
+# ---- iptables：自定义链 SSHBAN，挂到 INPUT 最前面
+ipt_init() {
+  local bin
+  for bin in iptables ip6tables; do
+    command -v $bin >/dev/null 2>&1 || continue
+    $bin -w -n SSHBAN >/dev/null 2>&1 || $bin -w -N SSHBAN 2>/dev/null || true
+    $bin -w -C INPUT -j SSHBAN >/dev/null 2>&1 || $bin -w -I INPUT 1 -j SSHBAN 2>/dev/null || true
+  done
+  return 0
+}
+ipt_bin_of() { if is_v6 "$1"; then echo ip6tables; else echo iptables; fi; }
+ipt_ban() {
+  local ip=$1 bin
+  bin=$(ipt_bin_of "$ip")
+  $bin -w -C SSHBAN -s "$ip" -j DROP >/dev/null 2>&1 && return 0
+  $bin -w -I SSHBAN 1 -s "$ip" -j DROP >/dev/null 2>&1
+}
+ipt_unban() {
+  local ip=$1 bin
+  bin=$(ipt_bin_of "$ip")
+  $bin -w -D SSHBAN -s "$ip" -j DROP >/dev/null 2>&1 || true
+}
+ipt_banned() {
+  local ip=$1 bin
+  bin=$(ipt_bin_of "$ip")
+  $bin -w -C SSHBAN -s "$ip" -j DROP >/dev/null 2>&1
+}
+
+# ---- firewalld：rich rule（仅在既没有 nft 也没有 iptables 时用）
+fw_fam() { if is_v6 "$1"; then echo ipv6; else echo ipv4; fi; }
+fw_ban() {
+  local ip=$1 fam
+  fam=$(fw_fam "$ip")
+  firewall-cmd --permanent --add-rich-rule="rule family=${fam} source address=\"${ip}\" drop" >/dev/null 2>&1 || return 1
+  firewall-cmd --reload >/dev/null 2>&1
+}
+fw_unban() {
+  local ip=$1 fam
+  fam=$(fw_fam "$ip")
+  firewall-cmd --permanent --remove-rich-rule="rule family=${fam} source address=\"${ip}\" drop" >/dev/null 2>&1 || true
+  firewall-cmd --reload >/dev/null 2>&1 || true
+}
+fw_banned() {
+  firewall-cmd --list-rich-rules 2>/dev/null | grep -qF "$1"
+}
+
+backend_ban() {
+  case $BACKEND in
+    nft) nft_ban "$1" "$2" ;;
+    iptables) ipt_ban "$1" ;;
+    firewalld) fw_ban "$1" ;;
+    *) return 1 ;;
+  esac
+}
+backend_unban() {
+  case $BACKEND in
+    nft) nft_unban "$1" ;;
+    iptables) ipt_unban "$1" ;;
+    firewalld) fw_unban "$1" ;;
+    *) return 1 ;;
+  esac
+}
+backend_banned() {
+  case $BACKEND in
+    nft) nft_banned "$1" ;;
+    iptables) ipt_banned "$1" ;;
+    firewalld) fw_banned "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------- 状态文件
+db_has() { [[ -s $DB ]] && awk -v ip="$1" '$1==ip{f=1} END{exit !f}' "$DB" 2>/dev/null; }
+db_put() {
+  local ip=$1 exp=$2 t
+  t=$(mktemp) || return 1
+  awk -v ip="$ip" '$1!=ip' "$DB" 2>/dev/null >"$t"
+  printf '%s\t%s\n' "$ip" "$exp" >>"$t"
+  mv "$t" "$DB"
+  chmod 600 "$DB" 2>/dev/null || true
+}
+db_del() {
+  local ip=$1 t
+  t=$(mktemp) || return 1
+  awk -v ip="$ip" '$1!=ip' "$DB" 2>/dev/null >"$t"
+  mv "$t" "$DB"
+  chmod 600 "$DB" 2>/dev/null || true
+}
+db_count() { [[ -s $DB ]] && awk 'NF{c++} END{print c+0}' "$DB" || echo 0; }
+
+# ---------------------------------------------------------------- 日志解析
+# 只统计「认证失败」行；Accepted 会清零该 IP 的计数（合法用户手抖几次不会被误封）
+# 不统计 Invalid user / maximum attempts 行，避免同一次尝试被重复计数
+parse_log() {
+  awk '
+    function grab(   s, ip) {
+      ip = ""
+      if (match($0, /from [0-9A-Fa-f:.]+ port [0-9]+/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^from /, "", s); sub(/ port .*/, "", s); ip = s
+      } else if (match($0, /rhost=[0-9A-Fa-f:.]+/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^rhost=/, "", s); ip = s
+      }
+      return ip
+    }
+    /Accepted (password|publickey|keyboard-interactive)/ {
+      ip = grab(); if (ip != "") cnt[ip] = 0; next
+    }
+    /Failed (password|publickey|keyboard-interactive)/ {
+      ip = grab()
+      if (ip != "" && ip != "127.0.0.1" && ip != "::1") cnt[ip]++
+      next
+    }
+    END { for (k in cnt) printf "%s\t%d\n", k, cnt[k] }
+  '
+}
+
+journal_selector() {
+  [[ -n $JOURNAL_SELECTOR ]] && return 0
+  command -v journalctl >/dev/null 2>&1 || return 1
+  journalctl -q -n 0 --no-pager >/dev/null 2>&1 || return 1
+  if [[ -n $(journalctl -q -t sshd -o cat --no-pager -n 50 2>/dev/null | head -1) ]]; then
+    JOURNAL_SELECTOR="-t sshd"
+  elif [[ -n $(journalctl -q _COMM=sshd -o cat --no-pager -n 50 2>/dev/null | head -1) ]]; then
+    JOURNAL_SELECTOR="_COMM=sshd"
+  else
+    JOURNAL_SELECTOR="-t sshd"   # 还没产生过日志，按标准 ident 取
+  fi
+  return 0
+}
+
+log_source() {
+  if [[ -n ${SSH_BAN_LOGFILE:-} ]]; then echo "文件 ${SSH_BAN_LOGFILE}（手动指定）"
+  elif journal_selector; then echo "journald (${JOURNAL_SELECTOR})"
+  else echo "文件 auth.log（journald 不可用）"; fi
+}
+
+collect_failures() { # 输出 "IP<TAB>窗口内失败次数"
+  local since f
+  if [[ -n ${SSH_BAN_LOGFILE:-} ]]; then
+    tail -n "${SSH_BAN_TAIL:-4000}" "$SSH_BAN_LOGFILE" 2>/dev/null | parse_log
+    return 0
+  fi
+  if journal_selector; then
+    since=$(( $(now) - WINDOW ))
+    # shellcheck disable=SC2086
+    journalctl -q $JOURNAL_SELECTOR --since "@$since" -o cat --no-pager 2>/dev/null | parse_log
+    return 0
+  fi
+  for f in /var/log/auth.log /var/log/secure /var/log/messages; do
+    [[ -r $f ]] && { tail -n 4000 "$f" | parse_log; return 0; }
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------- 封禁 / 解封
+ban_one() { # $1=IP $2=失败次数
+  local ip=$1 n=${2:-0} exp t
+  exp=$(( $(now) + BANTIME ))
+  if ! backend_ban "$ip" "$BANTIME"; then
+    log "ERROR 封禁 $ip 失败（后端 ${BACKEND}）"
+    return 1
+  fi
+  db_put "$ip" "$exp"
+  log "BAN $ip 失败 ${n} 次 / ${WINDOW}s → 封禁 $(human_secs "$BANTIME")（至 $(date -d "@$exp" '+%F %T' 2>/dev/null || echo "$exp")）"
+  return 0
+}
+
+unban_one() { # $1=IP $2=原因
+  local ip=$1 why=${2:-manual}
+  backend_unban "$ip"
+  db_del "$ip"
+  log "UNBAN $ip（${why}）"
+}
+
+expire_bans() {
+  local ip exp ts
+  ts=$(now)
+  [[ -s $DB ]] || return 0
+  while IFS=$'\t' read -r ip exp; do
+    [[ -z ${ip:-} ]] && continue
+    [[ $exp =~ ^[0-9]+$ ]] || continue
+    (( exp <= ts )) && unban_one "$ip" "到期自动解封"
+  done < <(cat "$DB")
+}
+
+restore_db() { # 服务重启/机器重启后把仍在有效期内的封禁重新下发
+  local ip exp ts
+  ts=$(now)
+  [[ -s $DB ]] || return 0
+  while IFS=$'\t' read -r ip exp; do
+    [[ -z ${ip:-} ]] && continue
+    [[ $exp =~ ^[0-9]+$ ]] || continue
+    if (( exp <= ts )); then
+      db_del "$ip"
+    else
+      backend_ban "$ip" $(( exp - ts ))
+    fi
+  done < <(cat "$DB")
+}
+
+scan_once() {
+  local ip n found=0
+  detect_backend || return 1
+  ensure_infra || { log "ERROR 初始化封禁规则失败（后端 ${BACKEND}）"; return 1; }
+  load_whitelist
+  cache_estab
+  while IFS=$'\t' read -r ip n; do
+    [[ -z ${ip:-} ]] && continue
+    [[ $n =~ ^[0-9]+$ ]] || continue
+    (( n < THRESHOLD )) && continue
+    if is_whitelisted "$ip"; then
+      log "SKIP $ip（${n} 次失败，但命中白名单/在线会话）"
+      continue
+    fi
+    db_has "$ip" && continue
+    ban_one "$ip" "$n" && found=1
+  done < <(collect_failures)
+  expire_bans
+  return 0
+}
+
+# ---------------------------------------------------------------- 子命令
+cmd_status() {
+  detect_backend || true
+  load_whitelist
+  echo "ssh-ban 状态"
+  echo "  策略        同一 IP 在 $(human_secs "$WINDOW") 内失败 ${THRESHOLD} 次 → 封禁 $(human_secs "$BANTIME")"
+  echo "  扫描间隔    ${SCAN_INTERVAL}s"
+  echo "  SSH 端口    ${SSH_PORT}"
+  echo "  封禁后端    ${BACKEND:-未找到（nftables / iptables / firewalld 都不可用）}"
+  echo "  日志源      $(log_source)"
+  echo "  当前封禁    $(db_count) 个 IP"
+  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files ssh-ban.service >/dev/null 2>&1; then
+    local act en
+    act=$(systemctl is-active ssh-ban.service 2>/dev/null); [[ -n $act ]] || act=unknown
+    en=$(systemctl is-enabled ssh-ban.service 2>/dev/null); [[ -n $en ]] || en=unknown
+    echo "  服务状态    ${act} / ${en}"
+  fi
+  echo "  白名单      ${WHITELIST[*]:-无}"
+  echo "  状态文件    ${DB}"
+  echo "  日志        ${LOG}"
+}
+
+cmd_list() {
+  local n ts ip exp left
+  n=$(db_count)
+  if [[ $n -eq 0 ]]; then echo "当前没有被封禁的 IP。"; return 0; fi
+  ts=$(now)
+  printf '%-42s %-12s %s\n' "IP" "剩余" "解封时间"
+  while IFS=$'\t' read -r ip exp; do
+    [[ -z ${ip:-} ]] && continue
+    left=$(( exp - ts )); (( left < 0 )) && left=0
+    printf '%-42s %-12s %s\n' "$ip" "$(human_secs "$left")" "$(date -d "@$exp" '+%F %T' 2>/dev/null || echo "$exp")"
+  done < <(sort -k2n "$DB")
+}
+
+cmd_check() {
+  local ip n total=0
+  echo "日志源：$(log_source)"
+  echo "窗口：最近 $(human_secs "$WINDOW")，阈值：${THRESHOLD} 次"
+  echo
+  printf '%-42s %-8s %s\n' "IP" "失败次数" "判定"
+  while IFS=$'\t' read -r ip n; do
+    [[ -z ${ip:-} ]] && continue
+    if (( n >= THRESHOLD )); then
+      if db_has "$ip"; then printf '%-42s %-8s %s\n' "$ip" "$n" "已封禁"
+      elif is_whitelisted "$ip"; then printf '%-42s %-8s %s\n' "$ip" "$n" "达标，但命中白名单"
+      else printf '%-42s %-8s %s\n' "$ip" "$n" "达标 → 下一次扫描会封禁"
+      fi
+    else
+      printf '%-42s %-8s %s\n' "$ip" "$n" "未达标"
+    fi
+    total=$((total + n))
+  done < <(collect_failures | sort -t$'\t' -k2nr)
+  [[ $total -eq 0 ]] && echo "（窗口内没有可统计的认证失败记录）"
+  return 0
+}
+
+cmd_ban() {
+  local ip=${1:-} t=${2:-$BANTIME}
+  [[ -z $ip ]] && { echo "用法：ssh-ban ban <IP> [秒]"; return 1; }
+  [[ $t =~ ^[0-9]+$ ]] || t=$BANTIME
+  detect_backend || { echo "未找到可用的封禁后端"; return 1; }
+  ensure_infra || { echo "初始化规则失败"; return 1; }
+  if backend_ban "$ip" "$t"; then
+    db_put "$ip" $(( $(now) + t ))
+    log "BAN $ip（手动，$(human_secs "$t")）"
+    echo "已封禁 $ip，时长 $(human_secs "$t")"
+  else
+    echo "封禁失败：$ip"
+    return 1
+  fi
+}
+
+cmd_unban() {
+  local ip=${1:-}
+  [[ -z $ip ]] && { echo "用法：ssh-ban unban <IP>"; return 1; }
+  detect_backend || true
+  unban_one "$ip" "手动解封"
+  echo "已解封 $ip"
+}
+
+cmd_unban_all() {
+  local ip exp n0
+  detect_backend || true
+  n0=$(db_count)
+  if [[ -s $DB ]]; then
+    while IFS=$'\t' read -r ip exp; do
+      [[ -n ${ip:-} ]] && backend_unban "$ip"
+    done < <(cat "$DB")
+  fi
+  : >"$DB"
+  log "UNBAN-ALL 清空全部封禁"
+  echo "已清空所有封禁（本次解除 ${n0} 条记录）"
+}
+
+cmd_test() {
+  local ip=192.0.2.1
+  detect_backend || { echo "[失败] 未找到可用的封禁后端（nftables / iptables / firewalld）"; return 1; }
+  echo "后端：${BACKEND}"
+  ensure_infra || { echo "[失败] 初始化规则失败（需要 root）"; return 1; }
+  echo "  规则表就绪"
+  if ! backend_ban "$ip" 10; then echo "[失败] 封禁动作执行失败"; return 1; fi
+  if backend_banned "$ip"; then
+    echo "  封禁 192.0.2.1 → 成功，内核里已能看到规则"
+  else
+    echo "  [警告] 封禁命令成功，但在内核规则里看不到（可能被上层策略覆盖）"
+  fi
+  backend_unban "$ip"
+  if backend_banned "$ip"; then
+    echo "  [警告] 解封后规则仍在，请手动检查"
+    return 1
+  fi
+  echo "  解封 → 成功"
+  echo "[通过] 封禁链路可用（测试地址 192.0.2.1 已恢复）"
+}
+
+cmd_uninstall() {
+  echo "卸载 ssh-ban ..."
+  command -v systemctl >/dev/null 2>&1 && {
+    systemctl disable --now ssh-ban.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/ssh-ban.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  }
+  cmd_unban_all >/dev/null 2>&1 || true
+  if command -v nft >/dev/null 2>&1; then nft delete table inet sshban >/dev/null 2>&1 || true; fi
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -w -D INPUT -j SSHBAN >/dev/null 2>&1 || true
+    iptables -w -F SSHBAN >/dev/null 2>&1 || true
+    iptables -w -X SSHBAN >/dev/null 2>&1 || true
+    iptables -w -F SSHBAN >/dev/null 2>&1 || true
+    ip6tables -w -D INPUT -j SSHBAN >/dev/null 2>&1 || true
+    ip6tables -w -X SSHBAN >/dev/null 2>&1 || true
+  fi
+  rm -f "$BIN"
+  echo "已卸载服务与规则。配置文件保留在 /etc/ssh-ban（要彻底清理：rm -rf /etc/ssh-ban /var/lib/ssh-ban ${LOG}）"
+}
+
+cmd_run() {
+  trap 'log "退出"; exit 0' TERM INT
+  detect_backend || { log "ERROR 未找到可用的封禁后端，服务退出"; exit 1; }
+  ensure_infra || log "WARN 初始化规则失败，稍后重试"
+  restore_db
+  log "启动：窗口 ${WINDOW}s / 阈值 ${THRESHOLD} 次 / 封禁 ${BANTIME}s / 后端 ${BACKEND} / 日志源 $(log_source)"
+  while true; do
+    scan_once || true
+    sleep "${SCAN_INTERVAL:-15}"
+  done
+}
+
+usage() {
+  cat <<'U'
+ssh-ban —— SSH 暴力破解自动封禁
+
+  ssh-ban status           查看策略、后端、日志源、当前封禁
+  ssh-ban list             列出被封禁的 IP 和剩余时间
+  ssh-ban check            立刻扫一次，打印窗口内各 IP 失败次数（只报告不封禁）
+  ssh-ban scan             立刻执行一次真正的封禁扫描
+  ssh-ban ban <IP> [秒]    手动封禁
+  ssh-ban unban <IP>       手动解封
+  ssh-ban unban-all        清空所有封禁
+  ssh-ban test             后端自检（用保留地址 192.0.2.1 演练封禁/解封）
+  ssh-ban uninstall        卸载（停服务、删文件、清空规则）
+  ssh-ban run              守护进程（systemd 用）
+U
+}
+
+case ${1:-status} in
+  run) cmd_run ;;
+  status) cmd_status ;;
+  list) cmd_list ;;
+  check) cmd_check ;;
+  ban) shift; cmd_ban "$@" ;;
+  unban) shift; cmd_unban "$@" ;;
+  unban-all | flush) cmd_unban_all ;;
+  scan) scan_once; echo "扫描完成，当前封禁 $(db_count) 个 IP" ;;
+  test) cmd_test ;;
+  uninstall) cmd_uninstall ;;
+  help | -h | --help) usage ;;
+  *) echo "未知子命令：$1（试 ssh-ban help）"; exit 1 ;;
+esac
+SSHBAN_SCRIPT_EOF
+  chmod 755 "$BAN_BIN"
+  ok "已安装 $BAN_BIN"
+
+  # --- systemd 服务
+  cat > "$BAN_UNIT_PATH" <<EOF
+[Unit]
+Description=SSH brute-force auto ban (ssh-ban)
+Documentation=file://${BAN_CONF_DIR}/ssh-ban.conf
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${BAN_BIN} run
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "$BAN_UNIT_PATH"
+  cmd "systemctl daemon-reload && systemctl enable --now ssh-ban.service"
+  systemctl daemon-reload 2>/dev/null || true
+  if systemctl enable --now ssh-ban.service >/dev/null 2>&1; then
+    ok "服务已启动并设为开机自启：ssh-ban.service"
+  else
+    warn "systemd 启动失败，尝试前台自检后手动排查：${BAN_BIN} status / journalctl -u ssh-ban -n 50"
+  fi
+  sleep 2
+  if systemctl is-active --quiet ssh-ban.service 2>/dev/null; then
+    ok "ssh-ban 运行中（backend=${BAN_BACKEND}）"
+  else
+    warn "ssh-ban 未处于 active 状态，看日志：journalctl -u ssh-ban -n 50 --no-pager"
+  fi
+
+  # --- 自检：拿保留地址 192.0.2.1 演练一次封禁/解封，确认防火墙链路通
+  echo
+  info "自检封禁链路（用文档保留地址 192.0.2.1 演练，不会影响真实流量）"
+  if "$BAN_BIN" test; then
+    ok "封禁链路自检通过"
+  else
+    warn "封禁链路自检未通过，自动封禁可能不生效，请按上面提示排查（日志 /var/log/ssh-ban.log）"
+  fi
+
+  # --- 日志源检查：看不到 sshd 日志就封不了人
+  if command -v journalctl >/dev/null 2>&1 && [[ -n $(journalctl -q -t sshd -o cat --no-pager -n 50 2>/dev/null | head -1) ]]; then
+    ok "日志源可用：journald（-t sshd）"
+  elif [[ -r /var/log/auth.log || -r /var/log/secure ]]; then
+    ok "日志源可用：$([[ -r /var/log/auth.log ]] && echo /var/log/auth.log || echo /var/log/secure)"
+  elif command -v journalctl >/dev/null 2>&1 && journalctl -q -n 0 --no-pager >/dev/null 2>&1; then
+    ok "日志源可用：journald（目前还没有 sshd 记录，登录几次后就会开始统计）"
+  else
+    warn "找不到 sshd 日志来源，自动封禁可能统计不到失败记录"
+    warn "排查看：journalctl -t sshd -n 20；或确认 /etc/ssh/sshd_config 里 SyslogFacility AUTH 未被改动"
+  fi
+
+  echo
+  hr
+  printf '%s\n' "${BOLD}自动封禁已就绪${RST}"
+  printf '  策略      %s 分钟内失败 %s 次 → 封禁 %s 分钟\n' "$BAN_WINDOW_MIN" "$BAN_THRESHOLD" "$BAN_TIME_MIN"
+  printf '  后端      %s（直接丢包，连 TCP 握手都进不来）\n' "$BAN_BACKEND"
+  printf '  作用范围  该 IP 的全部流量（不止 SSH 端口）\n'
+  printf '  白名单    %s（当前登录 IP 已加入）\n' "${BAN_CONF_DIR}/whitelist.conf"
+  printf '  常用命令  ssh-ban status | ssh-ban list | ssh-ban check | ssh-ban unban <IP> | ssh-ban unban-all\n'
+  printf '  实时日志  tail -f /var/log/ssh-ban.log   或   journalctl -u ssh-ban -f\n'
+  hr
+fi
+
+# ---------------------------------------------------------------- 9. 彻底禁用密码
+step "彻底禁用密码：锁定系统口令 + sudo 免密"
+
+info "ssh 层已经只认密钥了，这一步把「系统口令」本身作废，让密码在任何通道都用不了"
+info "顺序很重要：先配 sudo 免密，再锁口令，否则锁完就没法提权了"
+warn "代价：私钥（含私钥口令）成为唯一凭据；私钥丢了只能走云控制台 / VNC 重置密码救援"
+echo
+
+PWD_LOCKED=0
+ROOT_PWD_LOCKED=0
+SUDO_NOPASSWD=0
+SUDO_FILE="/etc/sudoers.d/90-ssh-keyonly-${TARGET_USER}"
+
+# 9.1 sudo 免密（锁定口令后唯一的提权方式）
+if [[ $TARGET_USER != root ]]; then
+  if ! command -v sudo >/dev/null 2>&1; then
+    warn "本机没装 sudo，跳过免密配置（后续锁定口令前会再检查，避免锁死提权）"
+  elif [[ -f $SUDO_FILE ]] && grep -qF "$TARGET_USER ALL=(ALL:ALL) NOPASSWD: ALL" "$SUDO_FILE"; then
+    ok "已存在免密 sudo：${SUDO_FILE}（建号时已写入）"
+    SUDO_NOPASSWD=1
+  elif ask_yn "给 ${TARGET_USER} 配置 sudo 免密（锁定口令后这是唯一的提权方式）？" "y" HD_SUDO_NOPASSWD; then
+    printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$TARGET_USER" > "$SUDO_FILE"
+    chmod 440 "$SUDO_FILE"
+    if visudo -cf "$SUDO_FILE" >/dev/null 2>&1; then
+      ok "已写入 ${SUDO_FILE}（${TARGET_USER} 提权免密）"
+      SUDO_NOPASSWD=1
+    else
+      rm -f "$SUDO_FILE"
+      warn "sudoers 语法校验失败，已删除该文件，未启用免密"
+      info "手动配：visudo -f ${SUDO_FILE}，加一行 ${TARGET_USER} ALL=(ALL:ALL) NOPASSWD: ALL"
+    fi
+  fi
+else
+  info "目标用户是 root，跳过 sudo 配置"
+fi
+
+# 9.2 锁定目标账号口令
+if [[ $TARGET_USER != root ]] && ask_yn "锁定 ${TARGET_USER} 的系统口令（此后该账号只能用私钥登录）？" "y" HD_LOCK_PASSWORD; then
+  IN_SUDO_GROUP=0
+  if id -nG "$TARGET_USER" 2>/dev/null | tr ' ' '\n' | grep -qwE 'sudo|wheel|admin'; then
+    IN_SUDO_GROUP=1
+  fi
+  if [[ $IN_SUDO_GROUP -eq 1 && $SUDO_NOPASSWD -eq 0 ]]; then
+    warn "${TARGET_USER} 在 sudo 组但没配免密 sudo，锁口令会让你提权不了，已跳过锁定"
+    info "想彻底禁用密码：先确认 $SUDO_FILE 生效，再执行 passwd -l ${TARGET_USER}"
+  else
+    CUR_HASH=$(getent shadow "$TARGET_USER" 2>/dev/null | cut -d: -f2)
+    printf '%s\n' "${CUR_HASH:-}" >"${BACKUP_DIR}/shadow.${TARGET_USER}"
+    chmod 600 "${BACKUP_DIR}/shadow.${TARGET_USER}"
+    if passwd -l "$TARGET_USER" >/dev/null 2>&1; then
+      ok "已锁定 ${TARGET_USER} 的系统口令（shadow 标记 !，密码登录与密码 sudo 全部失效）"
+      PWD_LOCKED=1
+    else
+      warn "锁定失败，可手动执行：passwd -l ${TARGET_USER}"
+    fi
+  fi
+fi
+
+# 9.3 锁定 root 口令（云控制台仍可重置密码救援）
+if [[ $TARGET_USER == root ]]; then
+  info "目标用户是 root，口令锁定统一在下面处理"
+elif [[ $ROOT_PW != 已设置密码* ]]; then
+  info "root 当前没有可用密码，无需锁定"
+elif ask_yn "锁定 root 的系统口令（控制台/VNC 仍可重置密码救援）？" "y" HD_LOCK_ROOT_PASSWORD; then
+  CUR_ROOT_HASH=$(getent shadow root 2>/dev/null | cut -d: -f2)
+  printf '%s\n' "${CUR_ROOT_HASH:-}" >"${BACKUP_DIR}/shadow.root"
+  chmod 600 "${BACKUP_DIR}/shadow.root"
+  if passwd -l root >/dev/null 2>&1; then
+    ok "已锁定 root 系统口令"
+    ROOT_PWD_LOCKED=1
+  else
+    warn "锁定 root 口令失败，可手动执行：passwd -l root"
+  fi
+fi
+
+# 目标用户就是 root 的情况：上面 9.2 跳过了，这里按「锁 root」处理
+if [[ $TARGET_USER == root ]] && ask_yn "锁定 root 的系统口令（此后 root 只能用私钥登录）？" "y" HD_LOCK_PASSWORD; then
+  CUR_ROOT_HASH=$(getent shadow root 2>/dev/null | cut -d: -f2)
+  printf '%s\n' "${CUR_ROOT_HASH:-}" >"${BACKUP_DIR}/shadow.root"
+  chmod 600 "${BACKUP_DIR}/shadow.root"
+  if passwd -l root >/dev/null 2>&1; then
+    ok "已锁定 root 系统口令"
+    PWD_LOCKED=1
+    ROOT_PWD_LOCKED=1
+  else
+    warn "锁定失败，可手动执行：passwd -l root"
+  fi
+fi
+
+# 9.4 锁定后立刻复验密钥登录：万一某些 PAM 配置把锁定账号也拒了，马上自动恢复口令
+if [[ $PWD_LOCKED -eq 1 ]]; then
+  echo
+  info "锁定口令后立即复验密钥登录（走当前仍在运行的 ${SVC_NAME}，端口 ${OLD_PORT}）"
+  if ! command -v ssh >/dev/null 2>&1; then
+    warn "本机没有 ssh 客户端，跳过复验；重启后请务必新开终端确认能登录"
+  else
+    LOCKA=$(mktemp); LOCKP=$(mktemp)
+    printf '#!/bin/sh\ncat "%s"\n' "$LOCKP" >"$LOCKA"
+    chmod 700 "$LOCKA"
+    printf '%s\n' "$PASSPHRASE" >"$LOCKP"
+    chmod 600 "$LOCKP"
+    LOCKCHK=0
+    for _h in 127.0.0.1 ::1; do
+      if SSH_ASKPASS="$LOCKA" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 setsid -w \
+        ssh -i "$KEY_PATH" -p "$OLD_PORT" \
+          -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
+          -o PasswordAuthentication=no -o StrictHostKeyChecking=no \
+          -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8 \
+          -o NumberOfPasswordPrompts=1 \
+          "$TARGET_USER@$_h" 'echo LOCKCHK_OK' 2>/dev/null | grep -q LOCKCHK_OK; then
+        LOCKCHK=1
+        break
+      fi
+    done
+    rm -f "$LOCKA" "$LOCKP"
+    if [[ $LOCKCHK -eq 1 ]]; then
+      ok "密钥登录仍然正常：锁定口令没有影响公钥认证"
+    else
+      warn "锁定口令后密钥登录复验失败，自动恢复原口令（避免把你锁在门外）"
+      usermod -p "$(cat "${BACKUP_DIR}/shadow.${TARGET_USER}" 2>/dev/null)" "$TARGET_USER" 2>/dev/null || true
+      PWD_LOCKED=0
+      warn "已恢复 ${TARGET_USER} 的口令；SSH 仍然只用密钥（PasswordAuthentication no），密码进不来"
+      warn "排查：journalctl -u ${SVC_NAME} -n 50；确认 /etc/pam.d/sshd 没有被改成 account required pam_unix 之类"
+    fi
+  fi
+fi
+
+echo
+hr
+if [[ $PWD_LOCKED -eq 1 ]]; then
+  printf '%s\n' "${BOLD}${GRN}密码已彻底禁用${RST}"
+  printf '  登录方式  %s 的私钥（+ 私钥口令），无任何密码通道\n' "$TARGET_USER"
+  printf '  提权方式  %s\n' "$( ((SUDO_NOPASSWD)) && echo 'sudo 免密（密钥即凭据）' || echo '沿用原 sudo 配置' )"
+  printf '  root      %s\n' "$( ((ROOT_PWD_LOCKED)) && echo '口令已锁 + 远程登录已禁' || echo '远程登录已禁（口令未动）' )"
+  printf '  救援路径  云控制台 / VNC 重置 root 密码，或用 provider 的救援模式\n'
+else
+  printf '%s\n' "${YEL}系统口令未锁定${RST}：SSH 层已经只用密钥，但账号口令仍然存在"
+  printf '  想彻底禁用：确认 sudo 可用后执行 passwd -l %s（root 用 passwd -l root）\n' "$TARGET_USER"
+fi
+hr
+
+# ---------------------------------------------------------------- 10. 私钥交付
 step "把私钥交给你保存（请务必完成这一步）"
 
 PRIV_B64_FILE="${KEY_PATH}.b64.txt"
@@ -854,7 +1973,7 @@ if ! ask_yes_no "你是否已经成功保存了私钥（SFTP下载 / 文本复�
   [[ ${CONT:-} == "q" ]] && die "已退出。配置已写入但未重启，私钥仍在 ${KEY_PATH}；回滚：$BACKUP_DIR/restore.sh"
 fi
 
-# ---------------------------------------------------------------- 9. 汇总 + 重启
+# ---------------------------------------------------------------- 11. 汇总 + 重启
 step "加固结果汇总（请立即抄下来）"
 
 echo
@@ -865,6 +1984,16 @@ printf '  %-14s %s\n' "服务器地址"    "${SERVER_IP}"
 printf '  %-14s %s\n' "私钥口令"      "${BOLD}${YEL}${PASSPHRASE}${RST}"
 printf '  %-14s %s\n' "私钥本地文件名" "id_rsa_${HOSTSHORT}（服务器上原文件：${KEY_PATH}）"
 printf '  %-14s %s\n' "公钥指纹"      "${KEY_FP}"
+if [[ ${PWD_LOCKED:-0} -eq 1 ]]; then
+  printf '  %-14s %s\n' "密码通道" "已彻底禁用（系统口令已锁，仅私钥可登录）"
+else
+  printf '  %-14s %s\n' "密码通道" "SSH 已禁密码，系统口令仍在（未锁定）"
+fi
+if [[ ${BAN_ENABLED:-0} -eq 1 ]]; then
+  printf '  %-14s %s\n' "防爆破"  "${BAN_WINDOW_MIN} 分钟内失败 ${BAN_THRESHOLD} 次 → 封禁 ${BAN_TIME_MIN} 分钟（ssh-ban status）"
+else
+  printf '  %-14s %s\n' "防爆破"  "未启用"
+fi
 printf '  %-14s %s\n' "回滚脚本"      "${BACKUP_DIR}/restore.sh"
 printf '%s\n' "${BOLD}${GRN}└────────────────────────────────────────────────────────────────┘${RST}"
 echo
@@ -964,7 +2093,7 @@ if [[ $FINAL_OK -eq 0 ]]; then
   warn "当前会话还开着，可先别关；排查：journalctl -u ${SVC_NAME} -n 80 / sshd -T；必要时回滚 $BACKUP_DIR/restore.sh"
 fi
 
-# ---------------------------------------------------------------- 10. 收尾
+# ---------------------------------------------------------------- 12. 收尾
 step "收尾：清理服务器上的私钥副本"
 
 echo
@@ -1000,5 +2129,12 @@ hr
 printf '%s\n' "${YEL}立刻做这三件事：${RST}"
 printf '%s\n' "  1. 新开一个终端，用上面的 ssh 命令登录一次（确认没问题再关当前会话）"
 printf '%s\n' "  2. 把端口、私钥口令、私钥文件三样都存到密码管理器（口令丢了就进不去）"
+if [[ ${PWD_LOCKED:-0} -eq 1 ]]; then
+  printf '%s\n' "     密码已彻底禁用：私钥 + 私钥口令是唯一凭据，务必存两份（U盘 / 密码管理器）"
+  printf '%s\n' "     私钥全丢时只能走云控制台 / VNC 重置 root 密码救援"
+fi
 printf '%s\n' "  3. 云服务器安全组放通 ${NEW_PORT}/tcp，并确认旧端口 ${OLD_PORT} 已关闭"
+if [[ ${BAN_ENABLED:-0} -eq 1 ]]; then
+  printf '%s\n' "  4. 自动封禁已开启：ssh-ban list 看谁在撞端口，ssh-ban status 看策略"
+fi
 hr
