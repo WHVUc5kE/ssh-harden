@@ -4,8 +4,11 @@
 #  用途：在任意 VPS 上拉取 ssh_harden.sh 并直接执行
 #  用法：curl -fsSL <install.sh 地址> | sudo bash
 #  可选环境变量：
-#      GITHUB_TOKEN  仓库为私有时的访问令牌（public 仓库不用设）
-#      HD_BRANCH     指定分支，默认 main
+#      GITHUB_TOKEN          仓库为私有时的访问令牌（public 仓库不用设）
+#      HD_BRANCH             指定分支，默认 main
+#      INSTALL_DRY_RUN=1     只下载校验，不执行加固脚本
+#      INSTALL_ALLOW_MISMATCH=1  哈希不一致时只告警不中止（自己改脚本没同步常量时用）
+#      INSTALL_EXPECT_SHA256 用外部指定的期望哈希覆盖内置常量
 # =============================================================================
 
 set -uo pipefail
@@ -13,6 +16,9 @@ set -uo pipefail
 REPO="WHVUc5kE/ssh-harden"
 BRANCH="${HD_BRANCH:-main}"
 SCRIPT="ssh_harden.sh"
+
+# 已发布 ssh_harden.sh 的 sha256；每次改动脚本都要同步（用 ./bump-sha256.sh 自动更新）
+EXPECTED_SHA256="f43e0c9aa23e436a78c04d06b5098a6b0d009269908d83f10fb398f9c1738bc0"
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
 API_BASE="https://api.github.com/repos/${REPO}/contents"
 
@@ -92,15 +98,47 @@ if [[ $fetch_ok -eq 0 ]]; then
 fi
 
 # ---- 完整性校验
+sha256_of() {
+  local f=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$f" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$f" | awk '{print $NF}'
+  fi
+}
+
+GOT_SHA=$(sha256_of "$OUT" || true)
+WANT_SHA="${INSTALL_EXPECT_SHA256:-$EXPECTED_SHA256}"
+
+if [[ -z ${GOT_SHA:-} ]]; then
+  say "${YEL}[注意]${RST} 本机没有 sha256sum/shasum/openssl，跳过哈希校验，只做语法检查"
+elif [[ -z ${WANT_SHA:-} ]]; then
+  say "${YEL}[注意]${RST} 未内置期望哈希，跳过比对。本次下载 sha256：${GOT_SHA}"
+elif [[ ${GOT_SHA} == "${WANT_SHA}" ]]; then
+  say "${GRN}[ OK ]${RST} sha256 与发布值一致：${GOT_SHA}"
+else
+  err "sha256 与发布值不一致，可能被篡改、被 CDN 截断，或仓库已更新但常量没同步"
+  say "     期望：${WANT_SHA}"
+  say "     实际：${GOT_SHA}"
+  if [[ ${INSTALL_ALLOW_MISMATCH:-0} == 1 ]]; then
+    say "${YEL}[注意]${RST} INSTALL_ALLOW_MISMATCH=1：仅告警，继续执行（风险自负）"
+  else
+    say "     确认是自己改过脚本、只是忘了更新 install.sh 里的常量，可这样绕过："
+    hl "curl -fsSL ${RAW_BASE}/install.sh | sudo INSTALL_ALLOW_MISMATCH=1 bash"
+    rm -f "$OUT"
+    exit 1
+  fi
+fi
+
 if ! bash -n "$OUT" 2>/dev/null; then
   err "下载到的脚本语法错误，可能被截断或篡改，已停止"
+  rm -f "$OUT"
   exit 1
 fi
 chmod +x "$OUT"
 say "${GRN}[ OK ]${RST} 已下载并校验：$(wc -l < "$OUT" | tr -d ' ') 行，$(wc -c < "$OUT" | tr -d ' ') 字节"
-if command -v sha256sum >/dev/null 2>&1; then
-  say "     sha256：$(sha256sum "$OUT" | awk '{print $1}')"
-fi
 
 say ""
 say "即将执行 SSH 加固脚本。它会先问端口、密钥强度、私钥口令，"

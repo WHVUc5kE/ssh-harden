@@ -75,6 +75,24 @@ curl -fsSL https://raw.githubusercontent.com/WHVUc5kE/ssh-harden/main/install.sh
 - 只下载不执行：加 `INSTALL_DRY_RUN=1`
 - 先看代码：`curl -fsSL .../main/ssh_harden.sh | less`
 
+### 完整性校验
+
+`install.sh` 内置已发布版本的 `sha256`，下载后会比对，不一致直接中止（防止被篡改、被 CDN 截断、或拉到了未预期的版本）：
+
+```
+[ OK ] sha256 与发布值一致：f43e0c9a...
+```
+
+- 自己改了脚本但忘记同步常量：`... | sudo INSTALL_ALLOW_MISMATCH=1 bash`（只告警不阻断）
+- 用外部指定哈希覆盖内置值：`INSTALL_EXPECT_SHA256=<hash>`
+- 本机没有 `sha256sum/shasum/openssl` 时跳过比对，仅做 `bash -n` 语法检查
+
+改完脚本记得同步哈希，仓库里带了小工具：
+
+```bash
+./bump-sha256.sh      # 把 install.sh 的 EXPECTED_SHA256 更新为当前 ssh_harden.sh 的哈希
+```
+
 ## 用法
 
 ```bash
