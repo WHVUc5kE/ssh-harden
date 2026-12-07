@@ -1,0 +1,46 @@
+name: verify
+
+# 只做读操作：无密钥、无写入、无第三方 Action
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出代码（不落盘凭据）
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 语法检查（bash -n）
+        run: |
+          set -e
+          for f in ssh_harden.sh install.sh bump-sha256.sh; do
+            bash -n "$f"
+            echo "OK  $f"
+          done
+
+      - name: 校验 EXPECTED_SHA256 与 ssh_harden.sh 一致
+        run: |
+          set -e
+          chmod +x bump-sha256.sh
+          ./bump-sha256.sh --check
+
+      - name: 校验可执行位
+        run: |
+          set -e
+          test -x ssh_harden.sh
+          test -x install.sh
+          echo "可执行位正常"
