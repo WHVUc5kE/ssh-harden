@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: 检出代码（不落盘凭据）
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           persist-credentials: false
 
