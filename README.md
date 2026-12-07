@@ -1,10 +1,6 @@
 # ssh_harden.sh
 
-[![verify](https://github.com/WHVUc5kE/ssh-harden/actions/workflows/verify.yml/badge.svg)](https://github.com/WHVUc5kE/ssh-harden/actions/workflows/verify.yml)
-
 一键 SSH 安全加固脚本（Linux / systemd），已在 Ubuntu 26.10 实体机上端到端验证。
-
-> ⚠️ **改脚本必做**：只要动了 `ssh_harden.sh`，提交前必须跑 `./bump-sha256.sh` 同步 `install.sh` 里的 `EXPECTED_SHA256`，否则所有人一键安装都会被哈希校验拦住。提交前自查：`./bump-sha256.sh --check`（不同步退出码为 1）。
 
 ## 功能
 
@@ -77,32 +73,8 @@ curl -fsSL https://raw.githubusercontent.com/WHVUc5kE/ssh-harden/main/install.sh
 
 - 仓库为私有时的等价写法：`GITHUB_TOKEN=ghp_xxx curl -fsSL ... | sudo bash`
 - 只下载不执行：加 `INSTALL_DRY_RUN=1`
+- 安装器会打印下载到的 sha256，需要核对时可与仓库里的 `ssh_harden.sh` 对比
 - 先看代码：`curl -fsSL .../main/ssh_harden.sh | less`
-
-### 完整性校验
-
-`install.sh` 内置已发布版本的 `sha256`，下载后会比对，不一致直接中止（防止被篡改、被 CDN 截断、或拉到了未预期的版本）：
-
-```
-[ OK ] sha256 与发布值一致：f43e0c9a...
-```
-
-- 自己改了脚本但忘记同步常量：`... | sudo INSTALL_ALLOW_MISMATCH=1 bash`（只告警不阻断）
-- 用外部指定哈希覆盖内置值：`INSTALL_EXPECT_SHA256=<hash>`
-- 本机没有 `sha256sum/shasum/openssl` 时跳过比对，仅做 `bash -n` 语法检查
-
-改完脚本记得同步哈希，仓库里带了小工具：
-
-```bash
-./bump-sha256.sh            # 把 install.sh 的 EXPECTED_SHA256 更新为当前 ssh_harden.sh 的哈希
-./bump-sha256.sh --check    # 只检查，未同步则以退出码 1 结束（适合放进提交前检查 / CI）
-```
-
-改脚本忘同步 → 装的人会看到：
-
-```
-[错误] sha256 与发布值不一致，可能被篡改、被 CDN 截断，或仓库已更新但常量没同步
-```
 
 ## 用法
 
