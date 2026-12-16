@@ -235,9 +235,8 @@ if command -v passwd >/dev/null 2>&1; then
 fi
 info "root 密码状态：${ROOT_PW}"
 
-SFTP_ENABLED=0
 if grep -rqiE '^[[:space:]]*Subsystem[[:space:]]+sftp' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null; then
-  SFTP_ENABLED=1; ok "SFTP 子系统已启用（Subsystem sftp）"
+  ok "SFTP 子系统已启用（Subsystem sftp）"
 else
   warn "未找到 Subsystem sftp 配置，SFTP 可能整体不可用"
 fi
@@ -496,6 +495,7 @@ while [[ -z $NEW_PORT ]]; do
   fi
   if ! [[ $IN_PORT =~ ^[0-9]+$ ]] || (( 10#$IN_PORT < 1 || 10#$IN_PORT > 65535 )); then
     err "「$IN_PORT」不是合法端口（需为 1-65535 的整数），请重新输入"
+    [[ ${HD_NONINTERACTIVE:-0} == 1 ]] && die "HD_PORT 非法：${IN_PORT}（非交互模式不重试）"
     continue
   fi
   P=$((10#$IN_PORT))
@@ -504,10 +504,15 @@ while [[ -z $NEW_PORT ]]; do
   fi
   if port_in_use "$P" && [[ $P != "$OLD_PORT" ]]; then
     err "端口 $P 已被系统占用（ss 检测到监听），请换一个"
+    [[ ${HD_NONINTERACTIVE:-0} == 1 ]] && die "HD_PORT 指定的端口 $P 已被占用（非交互模式不重试）"
     continue
   fi
   port_in_services "$P" && warn "端口 $P 在 /etc/services 中有登记（可能对应其他服务），请自行确认没有冲突"
-  port_bindable "$P" || { err "端口 $P 实际无法绑定（被占用），请换一个"; continue; }
+  if ! port_bindable "$P"; then
+    err "端口 $P 实际无法绑定（被占用），请换一个"
+    [[ ${HD_NONINTERACTIVE:-0} == 1 ]] && die "HD_PORT 指定的端口 $P 无法绑定（非交互模式不重试）"
+    continue
+  fi
   if [[ $P == "$OLD_PORT" ]]; then
     warn "你输入的端口与当前 SSH 端口相同，本次不会改变端口"
   fi
@@ -553,7 +558,11 @@ while true; do
   fi
   if (( ${#P1} < 8 )); then
     warn "口令长度只有 ${#P1} 位，偏弱"
-    ask_yes_no "仍然使用这个口令吗？" "n" || continue
+    if [[ ${HD_NONINTERACTIVE:-0} == 1 ]]; then
+      warn "[非交互] 沿用 HD_PASSPHRASE 指定的口令（不额外消费答题文件）"
+    else
+      ask_yes_no "仍然使用这个口令吗？" "n" || continue
+    fi
   fi
   PASSPHRASE=$P1
   break
@@ -608,7 +617,7 @@ fi
 # 恢复被锁定的账号口令、撤销 sudo 免密
 cat >> "$BACKUP_DIR/restore.sh" <<EOF
 for f in "$BACKUP_DIR"/shadow.*; do
-  [ -e "\$f" ] || continue
+  [ -s "\$f" ] || continue
   u=\${f##*/}; u=\${u#shadow.}
   echo "[*] 恢复账号 \$u 的口令哈希"
   usermod -p "\$(cat "\$f")" "\$u" 2>/dev/null || true
@@ -819,7 +828,6 @@ ok "sshd -T 解析正常，端口与认证方式已按加固值生效"
 # ---------------------------------------------------------------- 6. 真实登录验证
 step "用新密钥做真实验证（不通过就回滚，不会把你锁在门外）"
 
-IPV4_LISTENING=0
 TEST_PIDFILE=/run/ssh_harden_test.pid
 TEST_STARTED=0
 VERIFY_PORT=$OLD_PORT
@@ -885,7 +893,11 @@ if [[ $SSH_TEST_RC -eq 0 ]] && grep -q 'SSH_KEY_LOGIN_OK' <<<"$SSH_TEST_OUT"; th
 else
   err "验证失败（exit=${SSH_TEST_RC}），输出如下："
   printf '%s\n' "$SSH_TEST_OUT" | sed 's/^/       /' >&2
-  if ask_yes_no "密钥登录验证失败，是否仍然继续（风险：可能无法再登录）？" "n"; then
+  if [[ ${HD_NONINTERACTIVE:-0} == 1 ]]; then
+    warn "[非交互] 密钥登录验证失败，自动回滚（不消费答题文件）"
+    "$BACKUP_DIR/restore.sh"
+    die "非交互模式：验证失败已自动回滚，请排查后重跑"
+  elif ask_yes_no "密钥登录验证失败，是否仍然继续（风险：可能无法再登录）？" "n"; then
     warn "已按你的确认继续，未回滚"
   else
     info "执行回滚 ..."
@@ -1450,10 +1462,66 @@ log_source() {
   else echo "文件 auth.log（journald 不可用）"; fi
 }
 
+# syslog 时间戳（如 "Dec 16 18:00:00"）不带年份：按当前年解析，
+# 若比现在晚超过 2 天则视为上一年（跨年场景）；无法解析时间戳的行保留
+filter_window() { # stdin → 只保留最近 WINDOW 秒内的行
+  local cutoff
+  cutoff=$(( $(now) - WINDOW ))
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$cutoff" 3<&0 <<'PY'
+import sys, re, datetime, os
+cutoff = float(sys.argv[1])
+now = datetime.datetime.now()
+mon = {m: i + 1 for i, m in enumerate(
+    ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'])}
+pat = re.compile(r'^([A-Z][a-z]{2})\s+(\d{1,2}) (\d{2}):(\d{2}):(\d{2})\s')
+for line in os.fdopen(3):
+    m = pat.match(line)
+    if not m or m.group(1) not in mon:
+        sys.stdout.write(line); continue
+    mo, d, H, M, S = m.groups()
+    try:
+        t = datetime.datetime(now.year, mon[mo], int(d), int(H), int(M), int(S))
+    except ValueError:
+        sys.stdout.write(line); continue
+    if (t - now).total_seconds() > 2 * 86400:
+        try:
+            t = t.replace(year=now.year - 1)
+        except ValueError:
+            pass
+    if t.timestamp() >= cutoff:
+        sys.stdout.write(line)
+PY
+  else
+    # 无 python3：awk 按月/日/时近似比较（跨年按 365 天回绕，闰年边界至多 1 天误差）
+    awk -v cut="$(date -d "@$cutoff" '+%b %e %T' 2>/dev/null)" \
+        -v nw="$(date -d "@$(now)" '+%b %e %T' 2>/dev/null)" '
+      function mon2n(m) { return int((index("JanFebMarAprMayJunJulAugSepOctNovDec", m) + 2) / 3) }
+      function epc(mo, d, tm,   t) { split(tm, t, ":"); return ((mon2n(mo) * 31 + d) * 86400) + t[1] * 3600 + t[2] * 60 + t[3] }
+      BEGIN {
+        have = (cut != "" && nw != "")
+        if (have) {
+          split(nw, a, " "); vn = epc(a[1], a[2], a[3])
+          split(cut, b, " "); vc = epc(b[1], b[2], b[3])
+          if (vc > vn + 172800) vc -= 365 * 86400
+        }
+      }
+      {
+        if (!have) { print; next }
+        if ($1 ~ /^[A-Z][a-z][a-z]$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) {
+          v = epc($1, $2, $3)
+          if (v > vn + 172800) v -= 365 * 86400
+          if (v >= vc) print
+        } else print
+      }
+    '
+  fi
+}
+
 collect_failures() { # 输出 "IP<TAB>窗口内失败次数"
   local since f
   if [[ -n ${SSH_BAN_LOGFILE:-} ]]; then
-    tail -n "${SSH_BAN_TAIL:-4000}" "$SSH_BAN_LOGFILE" 2>/dev/null | parse_log
+    tail -n "${SSH_BAN_TAIL:-4000}" "$SSH_BAN_LOGFILE" 2>/dev/null | filter_window | parse_log
     return 0
   fi
   if journal_selector; then
@@ -1463,7 +1531,7 @@ collect_failures() { # 输出 "IP<TAB>窗口内失败次数"
     return 0
   fi
   for f in /var/log/auth.log /var/log/secure /var/log/messages; do
-    [[ -r $f ]] && { tail -n 4000 "$f" | parse_log; return 0; }
+    [[ -r $f ]] && { tail -n 4000 "$f" | filter_window | parse_log; return 0; }
   done
   return 0
 }
@@ -1572,6 +1640,8 @@ cmd_list() {
 
 cmd_check() {
   local ip n total=0
+  load_whitelist
+  cache_estab
   echo "日志源：$(log_source)"
   echo "窗口：最近 $(human_secs "$WINDOW")，阈值：${THRESHOLD} 次"
   echo
@@ -1664,8 +1734,8 @@ cmd_uninstall() {
     iptables -w -D INPUT -j SSHBAN >/dev/null 2>&1 || true
     iptables -w -F SSHBAN >/dev/null 2>&1 || true
     iptables -w -X SSHBAN >/dev/null 2>&1 || true
-    iptables -w -F SSHBAN >/dev/null 2>&1 || true
     ip6tables -w -D INPUT -j SSHBAN >/dev/null 2>&1 || true
+    ip6tables -w -F SSHBAN >/dev/null 2>&1 || true
     ip6tables -w -X SSHBAN >/dev/null 2>&1 || true
   fi
   rm -f "$BIN"
@@ -1903,7 +1973,12 @@ if [[ $PWD_LOCKED -eq 1 ]]; then
       ok "密钥登录仍然正常：锁定口令没有影响公钥认证"
     else
       warn "锁定口令后密钥登录复验失败，自动恢复原口令（避免把你锁在门外）"
-      usermod -p "$(cat "${BACKUP_DIR}/shadow.${TARGET_USER}" 2>/dev/null)" "$TARGET_USER" 2>/dev/null || true
+      _saved_hash=$(cat "${BACKUP_DIR}/shadow.${TARGET_USER}" 2>/dev/null)
+      if [[ -n ${_saved_hash:-} ]]; then
+        usermod -p "$_saved_hash" "$TARGET_USER" 2>/dev/null || true
+      else
+        warn "备份的口令哈希为空，跳过自动恢复；请手动确认 ${TARGET_USER} 的口令状态"
+      fi
       PWD_LOCKED=0
       warn "已恢复 ${TARGET_USER} 的口令；SSH 仍然只用密钥（PasswordAuthentication no），密码进不来"
       warn "排查：journalctl -u ${SVC_NAME} -n 50；确认 /etc/pam.d/sshd 没有被改成 account required pam_unix 之类"
@@ -2066,16 +2141,13 @@ if ss -ltn 2>/dev/null | grep -qE ":${NEW_PORT}\b"; then
   ok "新端口 ${NEW_PORT} 已在监听"
   if ss -4 -ltn 2>/dev/null | grep -qE ":${NEW_PORT}\b"; then
     ok "IPv4 已在 ${NEW_PORT} 监听（IPv4 客户端可连）"
-    IPV4_LISTENING=1
   else
     err "只监听了 IPv6（[::]:${NEW_PORT}），IPv4 客户端会 Connection refused"
     warn "常见原因：socket 单元 BindIPv6Only=ipv6-only + ListenStream 只写了裸端口"
     warn "修复：在 ${SOCKET_UNIT}.d/override.conf 里显式写 ListenStream=0.0.0.0:${NEW_PORT}，再 daemon-reload + restart"
-    IPV4_LISTENING=0
   fi
 else
   err "新端口 ${NEW_PORT} 未监听！请检查 journalctl -u ${SVC_NAME} -n 50；需要时执行回滚"
-  IPV4_LISTENING=0
 fi
 if [[ $NEW_PORT == "$OLD_PORT" ]]; then
   info "端口未变更（仍为 ${NEW_PORT}）"
