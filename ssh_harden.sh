@@ -192,6 +192,27 @@ fi
 
 ok "预检通过"
 
+# ---- 系统软件包更新（Debian/Ubuntu 系）
+if command -v apt-get >/dev/null 2>&1; then
+  step "更新系统软件包（apt update && apt upgrade -y）"
+  export DEBIAN_FRONTEND=noninteractive
+  cmd "apt-get update"
+  if apt-get update; then
+    ok "apt update 完成"
+  else
+    warn "apt update 失败，跳过升级，继续后续步骤"
+  fi
+  cmd "apt-get upgrade -y"
+  if apt-get -y upgrade; then
+    ok "apt upgrade 完成"
+  else
+    warn "apt upgrade 失败，继续后续步骤"
+  fi
+  unset DEBIAN_FRONTEND
+else
+  info "未检测到 apt-get（非 Debian/Ubuntu 系），跳过系统软件包更新"
+fi
+
 # ---------------------------------------------------------------- 0.1 SFTP / root 登录现状
 step "系统 SSH / SFTP 现状检查（决定你能不能开 SFTP 窗口下载）"
 
