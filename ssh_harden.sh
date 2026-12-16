@@ -409,6 +409,9 @@ else
   # 关闭 root 远程登录后，必须有一个能提权的账号，否则管理权就只剩控制台了
   if id -nG "$TARGET_USER" 2>/dev/null | tr ' ' '\n' | grep -qwE 'sudo|wheel|admin'; then
     ok "${TARGET_USER} 在 sudo/wheel 组：关掉 root 远程登录后仍能提权"
+  elif [[ $TARGET_USER == "$NEWNAME" && -f "/etc/sudoers.d/90-ssh-keyonly-${NEWNAME}" ]]; then
+    # 刚创建的账号即使组加入失败，也已写入免密 sudoers，视为可提权，直接关 root 直连
+    ok "新账号 ${TARGET_USER} 已配置免密 sudo，关闭 root 远程登录"
   else
     warn "${TARGET_USER} 不在 sudo/wheel 组，关掉 root 远程登录后，SSH 上就再也拿不到 root 权限"
     if ask_yn "仍然关闭 root 远程登录吗？（不关则保留 root 仅密钥登录）" "n" HD_CLOSE_ROOT_NO_SUDO; then
