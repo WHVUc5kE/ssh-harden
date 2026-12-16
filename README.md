@@ -102,7 +102,11 @@ sudo bash /root/ssh-hardening-backup-<时间戳>/restore.sh
 sudo HD_NONINTERACTIVE=1 HD_PORT=22222 HD_BITS=4096 HD_PASSPHRASE='yourpass' bash ssh_harden.sh
 ```
 
-用于批量/自动化执行，答题文件用 `mktemp` 生成并在退出时清理。常用开关：
+用于批量/自动化执行，答题文件用 `mktemp` 生成并在退出时清理。
+
+非交互模式下不做条件性追问，避免答题错位：弱口令直接沿用并告警；密钥登录验证失败自动回滚并退出；`HD_PORT` 非法或被占用时立即报错退出。
+
+常用开关：
 
 | 变量 | 作用 | 默认 |
 | --- | --- | --- |
@@ -110,6 +114,14 @@ sudo HD_NONINTERACTIVE=1 HD_PORT=22222 HD_BITS=4096 HD_PASSPHRASE='yourpass' bas
 | `HD_BAN` / `HD_BAN_WINDOW_MIN` / `HD_BAN_THRESHOLD` / `HD_BAN_TIME_MIN` | 是否装自动封禁及策略 | `y` / 5 / 5 / 60 |
 | `HD_SUDO_NOPASSWD` / `HD_LOCK_PASSWORD` / `HD_LOCK_ROOT_PASSWORD` | 免密 sudo、锁账号口令、锁 root 口令 | `y` |
 | `HD_CLOSE_ROOT_NO_SUDO` | 目标用户没有 sudo 权限时是否仍关 root 登录 | `n` |
+
+## 回归测试
+
+```bash
+bash tests/run_tests.sh
+```
+
+从 `ssh_harden.sh` 提取真实代码段运行，防火墙 / 服务 / 账号操作全部用 stub 隔离，不改动本机系统。覆盖：非交互答题对齐、日志时间窗口过滤、空哈希恢复保护、`ssh-ban check` 白名单、卸载规则清理。
 
 ## 注意
 
