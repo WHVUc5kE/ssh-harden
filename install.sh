@@ -41,25 +41,6 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   fi
 fi
 
-# ---- 系统软件包更新（Debian/Ubuntu 系）
-if command -v apt-get >/dev/null 2>&1; then
-  say "${BOLD}更新系统软件包（apt update && apt upgrade -y）${RST}"
-  export DEBIAN_FRONTEND=noninteractive
-  if apt-get update; then
-    say "${GRN}[ OK ]${RST} apt update 完成"
-  else
-    say "${YEL}[注意]${RST} apt update 失败，跳过升级，继续安装"
-  fi
-  if apt-get -y upgrade; then
-    say "${GRN}[ OK ]${RST} apt upgrade 完成"
-  else
-    say "${YEL}[注意]${RST} apt upgrade 失败，继续安装"
-  fi
-  unset DEBIAN_FRONTEND
-else
-  say "${YEL}[注意]${RST} 未检测到 apt-get（非 Debian/Ubuntu 系），跳过系统软件包更新"
-fi
-
 # ---- 依赖检查
 for c in curl mktemp; do
   command -v "$c" >/dev/null 2>&1 || { err "缺少命令：$c（请先安装）"; exit 1; }
