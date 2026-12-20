@@ -92,17 +92,18 @@ if [[ ${HD_NONINTERACTIVE:-0} == 1 ]]; then
     printf '%s\n' "${HD_PASSPHRASE:-}"           # 4 口令（空=随机生成）
     printf '%s\n' "${HD_PASSPHRASE:-}"           # 5 口令确认
     printf 'y\n'                                 # 6 确认继续
-    printf '%s\n' "${HD_BAN:-y}"                 # 7 是否安装自动封禁（空=y）
+    printf 'y\n'                                 # 7 已保存私钥并用旧端口验证（由执行方自行保证）
+    printf 'y\n'                                 # 8 「按回车继续」占位，正常走不到
+    printf 'y\n'                                 # 9 重启
+    printf 'y\n'                                 # 10 外部新端口验证（由执行方自行保证）
+    printf '%s\n' "${HD_BAN:-y}"                 # 11 是否安装自动封禁（空=y）
     if [[ ${HD_BAN:-y} =~ ^[Yy] ]]; then
-      printf '%s\n' "${HD_BAN_WINDOW_MIN:-5}"    # 8 统计窗口（分钟）
-      printf '%s\n' "${HD_BAN_THRESHOLD:-5}"     # 9 失败次数阈值
-      printf '%s\n' "${HD_BAN_TIME_MIN:-60}"     # 10 封禁时长（分钟）
+      printf '%s\n' "${HD_BAN_WINDOW_MIN:-5}"    # 12 统计窗口（分钟）
+      printf '%s\n' "${HD_BAN_THRESHOLD:-5}"     # 13 失败次数阈值
+      printf '%s\n' "${HD_BAN_TIME_MIN:-60}"     # 14 封禁时长（分钟）
     fi
-    printf 'y\n'                                 # 11 已保存私钥（由执行方自行保证）
-    printf 'y\n'                                 # 12 「按回车继续」占位，正常走不到
-    printf 'y\n'                                 # 13 重启
-    printf '%s\n' "${HD_SHRED_KEY:+y}"           # 14 是否删除私钥副本（空=n）
-    printf 'n\n'                                 # 15 兜底，避免 EOF 回落到默认值
+    printf '%s\n' "${HD_SHRED_KEY:+y}"           # 15 是否删除私钥副本（空=n）
+    printf 'n\n'                                 # 16 兜底，避免 EOF 回落到默认值
   } > "$NI_ANSFILE"
   exec 0< "$NI_ANSFILE"
   trap 'rm -f "$NI_ANSFILE"' EXIT
@@ -572,17 +573,21 @@ info "私钥口令：$( ((PASSPHRASE_GENERATED)) && echo '已自动生成（末�
 # 1.5 确认
 echo
 hr
-info "即将执行："
+info "即将执行（按顺序）："
 info "  1) 备份 SSH 配置到 ${BOLD}/root/ssh-hardening-backup-<时间戳>${RST}"
-info "  2) 为用户 ${TARGET_USER} 生成 RSA ${BITS} 位密钥对（带口令）"
+info "  2) 为用户 ${TARGET_USER} 生成并安装 RSA ${BITS} 位密钥对（带口令）"
 info "  3) 把 SSH 端口改为 ${NEW_PORT}，仅公钥登录，关闭密码与键盘交互式登录"
 if [[ $ROOT_LOGIN_VALUE == no ]]; then
   info "  4) 彻底禁止 root 远程登录（PermitRootLogin no）"
 else
   info "  4) root 仅允许密钥登录（因为目标用户就是 root）"
 fi
-info "  5) 锁定系统口令 + 配置 sudo 免密：密码在任何通道都不可用"
-info "  6) 用新密钥在新端口做一次真实登录验证，通过后重启 ${SVC_NAME}"
+info "  5) 本机临时验证新密钥可用，再放通防火墙端口"
+info "  6) 把私钥交给你：保存私钥，并用【旧端口 ${OLD_PORT}】验证登录（会暂停等你确认）"
+info "  7) 锁定系统口令 + 配置 sudo 免密：密码在任何通道都不可用"
+info "  8) 重启 SSH：新端口 ${NEW_PORT} 生效，再提示你用【新端口】做外部验证"
+info "  9) 最后安装自动封禁（防暴力破解），收尾清理"
+warn "中间自动执行时不用操作；两次暂停分别是「保存私钥并用旧端口验证」和「重启后用新端口验证」"
 hr
 ask_yes_no "确认继续？" "y" || die "已取消，未做任何修改"
 
@@ -1007,8 +1012,365 @@ fi
 
 warn "云服务器请额外确认「安全组 / 网络 ACL」已放通 ${NEW_PORT}/tcp，否则从外网仍然连不上"
 
-# ---------------------------------------------------------------- 8. 暴力破解自动封禁
+# ---------------------------------------------------------------- 8. 私钥交付（先用旧端口保存并验证）
+step "把私钥交给你保存（请务必完成这一步）"
+
+info "这是密钥环节的收尾：先保存私钥，并立刻用【旧端口 ${OLD_PORT}】验证这把私钥能登录"
+warn "新端口 ${NEW_PORT} 还没生效（要等后面「重启 SSH 服务」），现在先不要用新端口测"
+echo
+
+PRIV_B64_FILE="${KEY_PATH}.b64.txt"
+base64 -w0 "$KEY_PATH" > "$PRIV_B64_FILE" 2>/dev/null || base64 "$KEY_PATH" | tr -d '\n' > "$PRIV_B64_FILE"
+chmod 600 "$PRIV_B64_FILE"
+chown "$TARGET_USER:$TARGET_GROUP" "$PRIV_B64_FILE" 2>/dev/null || true
+SERVER_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -1)
+[[ -z ${SERVER_IP:-} ]] && SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+[[ -z ${SERVER_IP:-} ]] && SERVER_IP="<服务器IP>"
+
+echo
+hr
+printf '%s\n' "${BOLD}三种方式任选其一保存私钥（建议至少保存两份，并放到 U 盘/密码管理器）${RST}"
+hr
+printf '%s\n' "${BOLD}方式 1：复制下面 BEGIN/END 之间的全部内容（含首尾两行）${RST}"
+printf '%s\n' "======================= 私钥开始 ======================="
+cat "$KEY_PATH"
+printf '%s\n' "======================= 私钥结束 ======================="
+echo
+printf '%s\n' "${BOLD}方式 2：base64 单行文本（复制后本地解码）${RST}"
+printf '%s\n' "-----BEGIN BASE64-----"
+cat "$PRIV_B64_FILE"
+printf '\n%s\n' "-----END BASE64-------"
+printf '%s\n' "本地解码命令：  base64 -d > id_rsa_${HOSTSHORT}   （粘贴上面 base64 后回车，再按 Ctrl-D）"
+printf '%s\n' "然后：  chmod 600 id_rsa_${HOSTSHORT}"
+echo
+printf '%s\n' "${BOLD}方式 3：开 SFTP 窗口直接下载（最省事，推荐）${RST}"
+echo
+printf '%s\n' "服务器上的密钥文件路径（原样复制，SFTP 里可直接粘贴）："
+printf '     私钥        %s%s%s\n' "$BOLD" "$KEY_PATH" "$RST"
+printf '     公钥(可选)  %s%s.pub%s\n' "$BOLD" "$KEY_PATH" "$RST"
+printf '     base64副本  %s%s%s\n' "$BOLD" "$PRIV_B64_FILE" "$RST"
+echo
+printf '%s\n' "SFTP 连接参数（此刻旧端口 ${OLD_PORT} 还开着，趁重启前下载）："
+printf '     主机     %s\n' "$SERVER_IP"
+printf '     端口     %s\n' "$OLD_PORT"
+printf '     用户名   %s（密钥文件属主就是它，登录后即可看到并下载）\n' "$TARGET_USER"
+printf '     认证     沿用你当前登录这台机器的方式\n'
+echo
+printf '%s\n' "命令行一行下载（这条要在你自己的电脑上执行，不是在服务器上）："
+hl "scp -P $OLD_PORT ${TARGET_USER}@${SERVER_IP}:${KEY_PATH} ."
+echo
+printf '%s\n' "命令行交互式（同样在你本地电脑执行）："
+hl "sftp -P $OLD_PORT ${TARGET_USER}@${SERVER_IP}"
+printf '     sftp> lcd ~/Downloads\n'
+printf '     sftp> get %s\n' "$KEY_PATH"
+printf '     sftp> quit\n'
+warn "别在服务器上执行 get：源路径和目标路径相同会先把文件截断成 0 字节" 
+echo
+printf '%s\n' "图形化工具（WinSCP / MobaXterm / FileZilla / FinalShell / Xftp 等）："
+printf '%s\n' "     新建 SFTP 会话 → 填上面主机/端口/用户名 → 登录后在远端地址栏粘贴私钥路径 → 拖到本地"
+echo
+printf '%s\n' "下载完在本地做两步核对："
+printf '     chmod 600 <下载到的私钥文件>\n'
+printf '     ssh-keygen -lf <下载到的私钥文件>      # 指纹应为 %s\n' "$KEY_FP"
+echo
+warn "若 SFTP 报 Permission denied：私钥属主是 ${TARGET_USER} 且权限为 600，"
+warn "  请用该用户登录 SFTP，或临时执行 chown <你的SFTP用户> ${KEY_PATH}（下载完再改回 ${TARGET_USER}）"
+hr
+info "私钥在服务器上的路径：${KEY_PATH}（权限 600）"
+info "公钥路径：${KEY_PATH}.pub"
+info "base64 副本：${PRIV_B64_FILE}"
+info "公钥指纹（用于核对）：${KEY_FP}"
+hr
+echo
+printf '%s\n' "${BOLD}${YEL}现在用【旧端口 ${OLD_PORT}】验证私钥能登录（在你自己的电脑新开终端执行）${RST}"
+hl "ssh -i <本地私钥路径> -p ${OLD_PORT} ${TARGET_USER}@${SERVER_IP}"
+printf '%s\n' "     能登进去 = 密钥和账号没问题；新端口 ${NEW_PORT} 等重启后再测"
+echo
+if ! ask_yes_no "你是否已经保存了私钥，并用【旧端口 ${OLD_PORT}】+ 用户 ${TARGET_USER} + 该私钥成功登录过一次？" "n"; then
+  warn "请先保存私钥并用旧端口验证登录！脚本会暂停，完成后回到这里输入 y 继续"
+  read -r -p "     保存并验证成功后按回车继续（输入 q 退出脚本，保留当前状态）: " CONT || true
+  [[ ${CONT:-} == "q" ]] && die "已退出。配置已写入但未重启，私钥仍在 ${KEY_PATH}；回滚：$BACKUP_DIR/restore.sh"
+fi
+
+# ---------------------------------------------------------------- 9. 彻底禁用密码（交付私钥之后）
+step "彻底禁用密码：锁定系统口令 + sudo 免密"
+
+info "ssh 层已经只认密钥了，这一步把「系统口令」本身作废，让密码在任何通道都用不了"
+info "顺序很重要：先配 sudo 免密，再锁口令，否则锁完就没法提权了"
+warn "代价：私钥（含私钥口令）成为唯一凭据；私钥丢了只能走云控制台 / VNC 重置密码救援"
+echo
+
+PWD_LOCKED=0
+ROOT_PWD_LOCKED=0
+SUDO_NOPASSWD=0
+SUDO_FILE="/etc/sudoers.d/90-ssh-keyonly-${TARGET_USER}"
+
+# 9.1 sudo 免密（锁定口令后唯一的提权方式）
+if [[ $TARGET_USER != root ]]; then
+  if ! command -v sudo >/dev/null 2>&1; then
+    warn "本机没装 sudo，跳过免密配置（后续锁定口令前会再检查，避免锁死提权）"
+  elif [[ -f $SUDO_FILE ]] && grep -qF "$TARGET_USER ALL=(ALL:ALL) NOPASSWD: ALL" "$SUDO_FILE"; then
+    ok "已存在免密 sudo：${SUDO_FILE}（建号时已写入）"
+    SUDO_NOPASSWD=1
+  elif ask_yn "给 ${TARGET_USER} 配置 sudo 免密（锁定口令后这是唯一的提权方式）？" "y" HD_SUDO_NOPASSWD; then
+    printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$TARGET_USER" > "$SUDO_FILE"
+    chmod 440 "$SUDO_FILE"
+    if visudo -cf "$SUDO_FILE" >/dev/null 2>&1; then
+      ok "已写入 ${SUDO_FILE}（${TARGET_USER} 提权免密）"
+      SUDO_NOPASSWD=1
+    else
+      rm -f "$SUDO_FILE"
+      warn "sudoers 语法校验失败，已删除该文件，未启用免密"
+      info "手动配：visudo -f ${SUDO_FILE}，加一行 ${TARGET_USER} ALL=(ALL:ALL) NOPASSWD: ALL"
+    fi
+  fi
+else
+  info "目标用户是 root，跳过 sudo 配置"
+fi
+
+# 9.2 锁定目标账号口令
+if [[ $TARGET_USER != root ]] && ask_yn "锁定 ${TARGET_USER} 的系统口令（此后该账号只能用私钥登录）？" "y" HD_LOCK_PASSWORD; then
+  IN_SUDO_GROUP=0
+  if id -nG "$TARGET_USER" 2>/dev/null | tr ' ' '\n' | grep -qwE 'sudo|wheel|admin'; then
+    IN_SUDO_GROUP=1
+  fi
+  if [[ $IN_SUDO_GROUP -eq 1 && $SUDO_NOPASSWD -eq 0 ]]; then
+    warn "${TARGET_USER} 在 sudo 组但没配免密 sudo，锁口令会让你提权不了，已跳过锁定"
+    info "想彻底禁用密码：先确认 $SUDO_FILE 生效，再执行 passwd -l ${TARGET_USER}"
+  else
+    CUR_HASH=$(getent shadow "$TARGET_USER" 2>/dev/null | cut -d: -f2)
+    printf '%s\n' "${CUR_HASH:-}" >"${BACKUP_DIR}/shadow.${TARGET_USER}"
+    chmod 600 "${BACKUP_DIR}/shadow.${TARGET_USER}"
+    if passwd -l "$TARGET_USER" >/dev/null 2>&1; then
+      ok "已锁定 ${TARGET_USER} 的系统口令（shadow 标记 !，密码登录与密码 sudo 全部失效）"
+      PWD_LOCKED=1
+    else
+      warn "锁定失败，可手动执行：passwd -l ${TARGET_USER}"
+    fi
+  fi
+fi
+
+# 9.3 锁定 root 口令（云控制台仍可重置密码救援）
+if [[ $TARGET_USER == root ]]; then
+  info "目标用户是 root，口令锁定统一在下面处理"
+elif [[ $ROOT_PW != 已设置密码* ]]; then
+  info "root 当前没有可用密码，无需锁定"
+elif ask_yn "锁定 root 的系统口令（控制台/VNC 仍可重置密码救援）？" "y" HD_LOCK_ROOT_PASSWORD; then
+  CUR_ROOT_HASH=$(getent shadow root 2>/dev/null | cut -d: -f2)
+  printf '%s\n' "${CUR_ROOT_HASH:-}" >"${BACKUP_DIR}/shadow.root"
+  chmod 600 "${BACKUP_DIR}/shadow.root"
+  if passwd -l root >/dev/null 2>&1; then
+    ok "已锁定 root 系统口令"
+    ROOT_PWD_LOCKED=1
+  else
+    warn "锁定 root 口令失败，可手动执行：passwd -l root"
+  fi
+fi
+
+# 目标用户就是 root 的情况：上面 9.2 跳过了，这里按「锁 root」处理
+if [[ $TARGET_USER == root ]] && ask_yn "锁定 root 的系统口令（此后 root 只能用私钥登录）？" "y" HD_LOCK_PASSWORD; then
+  CUR_ROOT_HASH=$(getent shadow root 2>/dev/null | cut -d: -f2)
+  printf '%s\n' "${CUR_ROOT_HASH:-}" >"${BACKUP_DIR}/shadow.root"
+  chmod 600 "${BACKUP_DIR}/shadow.root"
+  if passwd -l root >/dev/null 2>&1; then
+    ok "已锁定 root 系统口令"
+    PWD_LOCKED=1
+    ROOT_PWD_LOCKED=1
+  else
+    warn "锁定失败，可手动执行：passwd -l root"
+  fi
+fi
+
+# 9.4 锁定后立刻复验密钥登录：万一某些 PAM 配置把锁定账号也拒了，马上自动恢复口令
+if [[ $PWD_LOCKED -eq 1 ]]; then
+  echo
+  info "锁定口令后立即复验密钥登录（走当前仍在运行的 ${SVC_NAME}，端口 ${OLD_PORT}）"
+  if ! command -v ssh >/dev/null 2>&1; then
+    warn "本机没有 ssh 客户端，跳过复验；重启后请务必新开终端确认能登录"
+  else
+    LOCKA=$(mktemp); LOCKP=$(mktemp)
+    printf '#!/bin/sh\ncat "%s"\n' "$LOCKP" >"$LOCKA"
+    chmod 700 "$LOCKA"
+    printf '%s\n' "$PASSPHRASE" >"$LOCKP"
+    chmod 600 "$LOCKP"
+    LOCKCHK=0
+    for _h in 127.0.0.1 ::1; do
+      if SSH_ASKPASS="$LOCKA" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 setsid -w \
+        ssh -i "$KEY_PATH" -p "$OLD_PORT" \
+          -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
+          -o PasswordAuthentication=no -o StrictHostKeyChecking=no \
+          -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8 \
+          -o NumberOfPasswordPrompts=1 \
+          "$TARGET_USER@$_h" 'echo LOCKCHK_OK' 2>/dev/null | grep -q LOCKCHK_OK; then
+        LOCKCHK=1
+        break
+      fi
+    done
+    rm -f "$LOCKA" "$LOCKP"
+    if [[ $LOCKCHK -eq 1 ]]; then
+      ok "密钥登录仍然正常：锁定口令没有影响公钥认证"
+    else
+      warn "锁定口令后密钥登录复验失败，自动恢复原口令（避免把你锁在门外）"
+      _saved_hash=$(cat "${BACKUP_DIR}/shadow.${TARGET_USER}" 2>/dev/null)
+      if [[ -n ${_saved_hash:-} ]]; then
+        usermod -p "$_saved_hash" "$TARGET_USER" 2>/dev/null || true
+      else
+        warn "备份的口令哈希为空，跳过自动恢复；请手动确认 ${TARGET_USER} 的口令状态"
+      fi
+      PWD_LOCKED=0
+      warn "已恢复 ${TARGET_USER} 的口令；SSH 仍然只用密钥（PasswordAuthentication no），密码进不来"
+      warn "排查：journalctl -u ${SVC_NAME} -n 50；确认 /etc/pam.d/sshd 没有被改成 account required pam_unix 之类"
+    fi
+  fi
+fi
+
+echo
+hr
+if [[ $PWD_LOCKED -eq 1 ]]; then
+  printf '%s\n' "${BOLD}${GRN}密码已彻底禁用${RST}"
+  printf '  登录方式  %s 的私钥（+ 私钥口令），无任何密码通道\n' "$TARGET_USER"
+  printf '  提权方式  %s\n' "$( ((SUDO_NOPASSWD)) && echo 'sudo 免密（密钥即凭据）' || echo '沿用原 sudo 配置' )"
+  printf '  root      %s\n' "$( ((ROOT_PWD_LOCKED)) && echo '口令已锁 + 远程登录已禁' || echo '远程登录已禁（口令未动）' )"
+  printf '  救援路径  云控制台 / VNC 重置 root 密码，或用 provider 的救援模式\n'
+else
+  printf '%s\n' "${YEL}系统口令未锁定${RST}：SSH 层已经只用密钥，但账号口令仍然存在"
+  printf '  想彻底禁用：确认 sudo 可用后执行 passwd -l %s（root 用 passwd -l root）\n' "$TARGET_USER"
+fi
+hr
+
+# ---------------------------------------------------------------- 10. 汇总 + 重启 + 最终验证
+step "加固结果汇总（请立即抄下来）"
+
+echo
+printf '%s\n' "${BOLD}${GRN}┌────────────────────────── 保存这些信息 ──────────────────────────┐${RST}"
+printf '  %-14s %s\n' "SSH 端口"      "${BOLD}${NEW_PORT}${RST}"
+printf '  %-14s %s\n' "登录用户"      "${TARGET_USER}"
+printf '  %-14s %s\n' "服务器地址"    "${SERVER_IP}"
+printf '  %-14s %s\n' "私钥口令"      "${BOLD}${YEL}${PASSPHRASE}${RST}"
+printf '  %-14s %s\n' "私钥本地文件名" "id_rsa_${HOSTSHORT}（服务器上原文件：${KEY_PATH}）"
+printf '  %-14s %s\n' "公钥指纹"      "${KEY_FP}"
+if [[ ${PWD_LOCKED:-0} -eq 1 ]]; then
+  printf '  %-14s %s\n' "密码通道" "已彻底禁用（系统口令已锁，仅私钥可登录）"
+else
+  printf '  %-14s %s\n' "密码通道" "SSH 已禁密码，系统口令仍在（未锁定）"
+fi
+printf '  %-14s %s\n' "防爆破"      "待配置（重启并验证新端口后，在最后一步询问）"
+printf '  %-14s %s\n' "回滚脚本"      "${BACKUP_DIR}/restore.sh"
+printf '%s\n' "${BOLD}${GRN}└────────────────────────────────────────────────────────────────┘${RST}"
+echo
+printf '%s\n' "以后登录命令："
+hl "ssh -i ~/.ssh/id_rsa_${HOSTSHORT} -p ${NEW_PORT} ${TARGET_USER}@${SERVER_IP}"
+echo
+printf '%s\n' "可选：在本地 ~/.ssh/config 里加一段，之后直接 ssh ${HOSTSHORT}-hardened 即可"
+printf '%s\n' "  Host ${HOSTSHORT}-hardened"
+printf '%s\n' "      HostName ${SERVER_IP}"
+printf '%s\n' "      Port ${NEW_PORT}"
+printf '%s\n' "      User ${TARGET_USER}"
+printf '%s\n' "      IdentityFile ~/.ssh/id_rsa_${HOSTSHORT}"
+printf '%s\n' "      IdentitiesOnly yes"
+echo
+
+warn "重启后旧端口 ${OLD_PORT} 将不再监听，密码登录将彻底不可用"
+info "下面这一步只重启 SSH 服务（${SVC_NAME}），不是重启整台机器，不会影响机器上其它服务"
+info "也不会断开你当前这个 SSH 会话——重启后请「新开一个终端」用私钥登录验证，成功后再关掉当前会话"
+echo
+
+ask_yes_no "现在重启 SSH 服务（不是重启系统，当前会话不会断开）使配置生效？" "y" || die "已停止。配置已写入但未重启，执行 systemctl restart ${SVC_NAME} 即可生效；回滚用 $BACKUP_DIR/restore.sh"
+
+step "重启 SSH 服务（不是重启系统）并验证"
+cmd "systemctl restart ${SVC_NAME}"
+if [[ $SOCKET_ACTIVATED -eq 1 ]]; then
+  cmd "systemctl restart ${SOCKET_UNIT}"
+  systemctl restart "$SOCKET_UNIT" && ok "${SOCKET_UNIT} 已重启"
+else
+  systemctl restart "$SVC_NAME" 2>/dev/null || service "$SVC_NAME" restart || die "重启 ${SVC_NAME} 失败，请立即执行 $BACKUP_DIR/restore.sh"
+fi
+sleep 2
+
+STATE_UNIT="$SVC_NAME"
+[[ $SOCKET_ACTIVATED -eq 1 ]] && STATE_UNIT="$SOCKET_UNIT"
+SERVICE_STATE=$(systemctl is-active "$STATE_UNIT" 2>/dev/null || echo unknown)
+if [[ $SERVICE_STATE == "active" ]]; then
+  ok "${STATE_UNIT} 状态：active (running)"
+else
+  err "${STATE_UNIT} 状态：${SERVICE_STATE}，请立刻回滚：$BACKUP_DIR/restore.sh"
+fi
+
+info "当前 sshd 监听情况："
+ss -ltnp 2>/dev/null | grep -E 'sshd' | sed 's/^/       /' || warn "未看到 sshd 监听行（可能被 systemd socket 接管）"
+
+if ss -ltn 2>/dev/null | grep -qE ":${NEW_PORT}\b"; then
+  ok "新端口 ${NEW_PORT} 已在监听"
+  if ss -4 -ltn 2>/dev/null | grep -qE ":${NEW_PORT}\b"; then
+    ok "IPv4 已在 ${NEW_PORT} 监听（IPv4 客户端可连）"
+  else
+    err "只监听了 IPv6（[::]:${NEW_PORT}），IPv4 客户端会 Connection refused"
+    warn "常见原因：socket 单元 BindIPv6Only=ipv6-only + ListenStream 只写了裸端口"
+    warn "修复：在 ${SOCKET_UNIT}.d/override.conf 里显式写 ListenStream=0.0.0.0:${NEW_PORT}，再 daemon-reload + restart"
+  fi
+else
+  err "新端口 ${NEW_PORT} 未监听！请检查 journalctl -u ${SVC_NAME} -n 50；需要时执行回滚"
+fi
+if [[ $NEW_PORT == "$OLD_PORT" ]]; then
+  info "端口未变更（仍为 ${NEW_PORT}）"
+elif ss -ltn 2>/dev/null | grep -qE ":${OLD_PORT}\b"; then
+  warn "旧端口 ${OLD_PORT} 仍在监听（可能还有别的进程，或 socket 未生效）"
+else
+  ok "旧端口 ${OLD_PORT} 已关闭"
+fi
+
+# 重启后再做一次最终验证（对新端口、对真实服务）
+step "最终验证（重启后的真实服务）"
+FINAL_OUT=""
+FINAL_RC=0
+ASKPASS2=$(mktemp); PASSFILE2=$(mktemp)
+printf '#!/bin/sh\ncat "%s"\n' "$PASSFILE2" > "$ASKPASS2"; chmod 700 "$ASKPASS2"
+printf '%s\n' "$PASSPHRASE" > "$PASSFILE2"; chmod 600 "$PASSFILE2"
+FINAL_OK=0
+for _h in 127.0.0.1 ::1; do
+  FINAL_OUT=""; FINAL_RC=0
+  FINAL_OUT=$(SSH_ASKPASS="$ASKPASS2" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 setsid -w \
+    ssh -i "$KEY_PATH" -p "$NEW_PORT" \
+      -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
+      -o PasswordAuthentication=no -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 \
+      -o NumberOfPasswordPrompts=1 \
+      "$TARGET_USER@$_h" 'echo FINAL_OK; echo "logged_in_as=$(whoami)"' 2>&1) || FINAL_RC=$?
+  if [[ $FINAL_RC -eq 0 ]] && grep -q FINAL_OK <<<"$FINAL_OUT"; then
+    FINAL_OK=1
+    ok "最终验证通过（${_h} → ${NEW_PORT}，私钥+口令）"
+    printf '%s\n' "$FINAL_OUT" | sed 's/^/       /'
+    break
+  fi
+  warn "${_h} 验证失败（exit=${FINAL_RC}），换下一个地址重试"
+done
+rm -f "$ASKPASS2" "$PASSFILE2"
+if [[ $FINAL_OK -eq 0 ]]; then
+  err "最终验证失败（exit=${FINAL_RC}）："
+  printf '%s\n' "$FINAL_OUT" | sed 's/^/       /' >&2
+  warn "当前会话还开着，可先别关；排查：journalctl -u ${SVC_NAME} -n 80 / sshd -T；必要时回滚 $BACKUP_DIR/restore.sh"
+fi
+
+echo
+hr
+printf '%s\n' "${BOLD}${YEL}→ 现在轮到你验证新端口（在你自己的电脑新开一个终端执行）${RST}"
+hl "ssh -i <本地私钥路径> -p ${NEW_PORT} ${TARGET_USER}@${SERVER_IP}"
+info "能登进去后再关闭当前会话；如果 Connection refused/超时，先检查云安全组是否放行 ${NEW_PORT}/tcp"
+if ! ask_yes_no "已用【新端口 ${NEW_PORT} + 用户 ${TARGET_USER} + 私钥】从外部成功登录了吗？" "n"; then
+  warn "先不要关闭当前会话！继续排查云安全组 / 本机防火墙 / ss -ltnp；决定放弃可回滚：$BACKUP_DIR/restore.sh"
+  if [[ ${HD_NONINTERACTIVE:-0} != 1 ]]; then
+    read -r -p "     验证成功后按回车继续（输入 q 退出脚本，保留当前状态）: " CONT || true
+    [[ ${CONT:-} == "q" ]] && die "已退出。SSH 已切到新端口 ${NEW_PORT}；回滚：$BACKUP_DIR/restore.sh"
+  fi
+fi
+hr
+
+# ---------------------------------------------------------------- 11. 暴力破解自动封禁（核心加固验证通过后）
 step "自动封禁暴力破解（同一 IP 在窗口内失败够次数就拉黑）"
+
+info "核心加固已经完成并验证通过；这一步只是加装防暴力破解，不影响登录"
+info "接下来几个问题直接回车用默认值即可（最后一步，装完就收尾）"
+echo
 
 BAN_ENABLED=0
 BAN_WINDOW_MIN=5
@@ -1852,341 +2214,6 @@ EOF
   printf '  常用命令  ssh-ban status | ssh-ban list | ssh-ban check | ssh-ban unban <IP> | ssh-ban unban-all\n'
   printf '  实时日志  tail -f /var/log/ssh-ban.log   或   journalctl -u ssh-ban -f\n'
   hr
-fi
-
-# ---------------------------------------------------------------- 9. 彻底禁用密码
-step "彻底禁用密码：锁定系统口令 + sudo 免密"
-
-info "ssh 层已经只认密钥了，这一步把「系统口令」本身作废，让密码在任何通道都用不了"
-info "顺序很重要：先配 sudo 免密，再锁口令，否则锁完就没法提权了"
-warn "代价：私钥（含私钥口令）成为唯一凭据；私钥丢了只能走云控制台 / VNC 重置密码救援"
-echo
-
-PWD_LOCKED=0
-ROOT_PWD_LOCKED=0
-SUDO_NOPASSWD=0
-SUDO_FILE="/etc/sudoers.d/90-ssh-keyonly-${TARGET_USER}"
-
-# 9.1 sudo 免密（锁定口令后唯一的提权方式）
-if [[ $TARGET_USER != root ]]; then
-  if ! command -v sudo >/dev/null 2>&1; then
-    warn "本机没装 sudo，跳过免密配置（后续锁定口令前会再检查，避免锁死提权）"
-  elif [[ -f $SUDO_FILE ]] && grep -qF "$TARGET_USER ALL=(ALL:ALL) NOPASSWD: ALL" "$SUDO_FILE"; then
-    ok "已存在免密 sudo：${SUDO_FILE}（建号时已写入）"
-    SUDO_NOPASSWD=1
-  elif ask_yn "给 ${TARGET_USER} 配置 sudo 免密（锁定口令后这是唯一的提权方式）？" "y" HD_SUDO_NOPASSWD; then
-    printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$TARGET_USER" > "$SUDO_FILE"
-    chmod 440 "$SUDO_FILE"
-    if visudo -cf "$SUDO_FILE" >/dev/null 2>&1; then
-      ok "已写入 ${SUDO_FILE}（${TARGET_USER} 提权免密）"
-      SUDO_NOPASSWD=1
-    else
-      rm -f "$SUDO_FILE"
-      warn "sudoers 语法校验失败，已删除该文件，未启用免密"
-      info "手动配：visudo -f ${SUDO_FILE}，加一行 ${TARGET_USER} ALL=(ALL:ALL) NOPASSWD: ALL"
-    fi
-  fi
-else
-  info "目标用户是 root，跳过 sudo 配置"
-fi
-
-# 9.2 锁定目标账号口令
-if [[ $TARGET_USER != root ]] && ask_yn "锁定 ${TARGET_USER} 的系统口令（此后该账号只能用私钥登录）？" "y" HD_LOCK_PASSWORD; then
-  IN_SUDO_GROUP=0
-  if id -nG "$TARGET_USER" 2>/dev/null | tr ' ' '\n' | grep -qwE 'sudo|wheel|admin'; then
-    IN_SUDO_GROUP=1
-  fi
-  if [[ $IN_SUDO_GROUP -eq 1 && $SUDO_NOPASSWD -eq 0 ]]; then
-    warn "${TARGET_USER} 在 sudo 组但没配免密 sudo，锁口令会让你提权不了，已跳过锁定"
-    info "想彻底禁用密码：先确认 $SUDO_FILE 生效，再执行 passwd -l ${TARGET_USER}"
-  else
-    CUR_HASH=$(getent shadow "$TARGET_USER" 2>/dev/null | cut -d: -f2)
-    printf '%s\n' "${CUR_HASH:-}" >"${BACKUP_DIR}/shadow.${TARGET_USER}"
-    chmod 600 "${BACKUP_DIR}/shadow.${TARGET_USER}"
-    if passwd -l "$TARGET_USER" >/dev/null 2>&1; then
-      ok "已锁定 ${TARGET_USER} 的系统口令（shadow 标记 !，密码登录与密码 sudo 全部失效）"
-      PWD_LOCKED=1
-    else
-      warn "锁定失败，可手动执行：passwd -l ${TARGET_USER}"
-    fi
-  fi
-fi
-
-# 9.3 锁定 root 口令（云控制台仍可重置密码救援）
-if [[ $TARGET_USER == root ]]; then
-  info "目标用户是 root，口令锁定统一在下面处理"
-elif [[ $ROOT_PW != 已设置密码* ]]; then
-  info "root 当前没有可用密码，无需锁定"
-elif ask_yn "锁定 root 的系统口令（控制台/VNC 仍可重置密码救援）？" "y" HD_LOCK_ROOT_PASSWORD; then
-  CUR_ROOT_HASH=$(getent shadow root 2>/dev/null | cut -d: -f2)
-  printf '%s\n' "${CUR_ROOT_HASH:-}" >"${BACKUP_DIR}/shadow.root"
-  chmod 600 "${BACKUP_DIR}/shadow.root"
-  if passwd -l root >/dev/null 2>&1; then
-    ok "已锁定 root 系统口令"
-    ROOT_PWD_LOCKED=1
-  else
-    warn "锁定 root 口令失败，可手动执行：passwd -l root"
-  fi
-fi
-
-# 目标用户就是 root 的情况：上面 9.2 跳过了，这里按「锁 root」处理
-if [[ $TARGET_USER == root ]] && ask_yn "锁定 root 的系统口令（此后 root 只能用私钥登录）？" "y" HD_LOCK_PASSWORD; then
-  CUR_ROOT_HASH=$(getent shadow root 2>/dev/null | cut -d: -f2)
-  printf '%s\n' "${CUR_ROOT_HASH:-}" >"${BACKUP_DIR}/shadow.root"
-  chmod 600 "${BACKUP_DIR}/shadow.root"
-  if passwd -l root >/dev/null 2>&1; then
-    ok "已锁定 root 系统口令"
-    PWD_LOCKED=1
-    ROOT_PWD_LOCKED=1
-  else
-    warn "锁定失败，可手动执行：passwd -l root"
-  fi
-fi
-
-# 9.4 锁定后立刻复验密钥登录：万一某些 PAM 配置把锁定账号也拒了，马上自动恢复口令
-if [[ $PWD_LOCKED -eq 1 ]]; then
-  echo
-  info "锁定口令后立即复验密钥登录（走当前仍在运行的 ${SVC_NAME}，端口 ${OLD_PORT}）"
-  if ! command -v ssh >/dev/null 2>&1; then
-    warn "本机没有 ssh 客户端，跳过复验；重启后请务必新开终端确认能登录"
-  else
-    LOCKA=$(mktemp); LOCKP=$(mktemp)
-    printf '#!/bin/sh\ncat "%s"\n' "$LOCKP" >"$LOCKA"
-    chmod 700 "$LOCKA"
-    printf '%s\n' "$PASSPHRASE" >"$LOCKP"
-    chmod 600 "$LOCKP"
-    LOCKCHK=0
-    for _h in 127.0.0.1 ::1; do
-      if SSH_ASKPASS="$LOCKA" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 setsid -w \
-        ssh -i "$KEY_PATH" -p "$OLD_PORT" \
-          -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
-          -o PasswordAuthentication=no -o StrictHostKeyChecking=no \
-          -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8 \
-          -o NumberOfPasswordPrompts=1 \
-          "$TARGET_USER@$_h" 'echo LOCKCHK_OK' 2>/dev/null | grep -q LOCKCHK_OK; then
-        LOCKCHK=1
-        break
-      fi
-    done
-    rm -f "$LOCKA" "$LOCKP"
-    if [[ $LOCKCHK -eq 1 ]]; then
-      ok "密钥登录仍然正常：锁定口令没有影响公钥认证"
-    else
-      warn "锁定口令后密钥登录复验失败，自动恢复原口令（避免把你锁在门外）"
-      _saved_hash=$(cat "${BACKUP_DIR}/shadow.${TARGET_USER}" 2>/dev/null)
-      if [[ -n ${_saved_hash:-} ]]; then
-        usermod -p "$_saved_hash" "$TARGET_USER" 2>/dev/null || true
-      else
-        warn "备份的口令哈希为空，跳过自动恢复；请手动确认 ${TARGET_USER} 的口令状态"
-      fi
-      PWD_LOCKED=0
-      warn "已恢复 ${TARGET_USER} 的口令；SSH 仍然只用密钥（PasswordAuthentication no），密码进不来"
-      warn "排查：journalctl -u ${SVC_NAME} -n 50；确认 /etc/pam.d/sshd 没有被改成 account required pam_unix 之类"
-    fi
-  fi
-fi
-
-echo
-hr
-if [[ $PWD_LOCKED -eq 1 ]]; then
-  printf '%s\n' "${BOLD}${GRN}密码已彻底禁用${RST}"
-  printf '  登录方式  %s 的私钥（+ 私钥口令），无任何密码通道\n' "$TARGET_USER"
-  printf '  提权方式  %s\n' "$( ((SUDO_NOPASSWD)) && echo 'sudo 免密（密钥即凭据）' || echo '沿用原 sudo 配置' )"
-  printf '  root      %s\n' "$( ((ROOT_PWD_LOCKED)) && echo '口令已锁 + 远程登录已禁' || echo '远程登录已禁（口令未动）' )"
-  printf '  救援路径  云控制台 / VNC 重置 root 密码，或用 provider 的救援模式\n'
-else
-  printf '%s\n' "${YEL}系统口令未锁定${RST}：SSH 层已经只用密钥，但账号口令仍然存在"
-  printf '  想彻底禁用：确认 sudo 可用后执行 passwd -l %s（root 用 passwd -l root）\n' "$TARGET_USER"
-fi
-hr
-
-# ---------------------------------------------------------------- 10. 私钥交付
-step "把私钥交给你保存（请务必完成这一步）"
-
-PRIV_B64_FILE="${KEY_PATH}.b64.txt"
-base64 -w0 "$KEY_PATH" > "$PRIV_B64_FILE" 2>/dev/null || base64 "$KEY_PATH" | tr -d '\n' > "$PRIV_B64_FILE"
-chmod 600 "$PRIV_B64_FILE"
-chown "$TARGET_USER:$TARGET_GROUP" "$PRIV_B64_FILE" 2>/dev/null || true
-SERVER_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -1)
-[[ -z ${SERVER_IP:-} ]] && SERVER_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-[[ -z ${SERVER_IP:-} ]] && SERVER_IP="<服务器IP>"
-
-echo
-hr
-printf '%s\n' "${BOLD}三种方式任选其一保存私钥（建议至少保存两份，并放到 U 盘/密码管理器）${RST}"
-hr
-printf '%s\n' "${BOLD}方式 1：复制下面 BEGIN/END 之间的全部内容（含首尾两行）${RST}"
-printf '%s\n' "======================= 私钥开始 ======================="
-cat "$KEY_PATH"
-printf '%s\n' "======================= 私钥结束 ======================="
-echo
-printf '%s\n' "${BOLD}方式 2：base64 单行文本（复制后本地解码）${RST}"
-printf '%s\n' "-----BEGIN BASE64-----"
-cat "$PRIV_B64_FILE"
-printf '\n%s\n' "-----END BASE64-------"
-printf '%s\n' "本地解码命令：  base64 -d > id_rsa_${HOSTSHORT}   （粘贴上面 base64 后回车，再按 Ctrl-D）"
-printf '%s\n' "然后：  chmod 600 id_rsa_${HOSTSHORT}"
-echo
-printf '%s\n' "${BOLD}方式 3：开 SFTP 窗口直接下载（最省事，推荐）${RST}"
-echo
-printf '%s\n' "服务器上的密钥文件路径（原样复制，SFTP 里可直接粘贴）："
-printf '     私钥        %s%s%s\n' "$BOLD" "$KEY_PATH" "$RST"
-printf '     公钥(可选)  %s%s.pub%s\n' "$BOLD" "$KEY_PATH" "$RST"
-printf '     base64副本  %s%s%s\n' "$BOLD" "$PRIV_B64_FILE" "$RST"
-echo
-printf '%s\n' "SFTP 连接参数（此刻旧端口 ${OLD_PORT} 还开着，趁重启前下载）："
-printf '     主机     %s\n' "$SERVER_IP"
-printf '     端口     %s\n' "$OLD_PORT"
-printf '     用户名   %s（密钥文件属主就是它，登录后即可看到并下载）\n' "$TARGET_USER"
-printf '     认证     沿用你当前登录这台机器的方式\n'
-echo
-printf '%s\n' "命令行一行下载（这条要在你自己的电脑上执行，不是在服务器上）："
-hl "scp -P $OLD_PORT ${TARGET_USER}@${SERVER_IP}:${KEY_PATH} ."
-echo
-printf '%s\n' "命令行交互式（同样在你本地电脑执行）："
-hl "sftp -P $OLD_PORT ${TARGET_USER}@${SERVER_IP}"
-printf '     sftp> lcd ~/Downloads\n'
-printf '     sftp> get %s\n' "$KEY_PATH"
-printf '     sftp> quit\n'
-warn "别在服务器上执行 get：源路径和目标路径相同会先把文件截断成 0 字节" 
-echo
-printf '%s\n' "图形化工具（WinSCP / MobaXterm / FileZilla / FinalShell / Xftp 等）："
-printf '%s\n' "     新建 SFTP 会话 → 填上面主机/端口/用户名 → 登录后在远端地址栏粘贴私钥路径 → 拖到本地"
-echo
-printf '%s\n' "下载完在本地做两步核对："
-printf '     chmod 600 <下载到的私钥文件>\n'
-printf '     ssh-keygen -lf <下载到的私钥文件>      # 指纹应为 %s\n' "$KEY_FP"
-echo
-warn "若 SFTP 报 Permission denied：私钥属主是 ${TARGET_USER} 且权限为 600，"
-warn "  请用该用户登录 SFTP，或临时执行 chown <你的SFTP用户> ${KEY_PATH}（下载完再改回 ${TARGET_USER}）"
-hr
-info "私钥在服务器上的路径：${KEY_PATH}（权限 600）"
-info "公钥路径：${KEY_PATH}.pub"
-info "base64 副本：${PRIV_B64_FILE}"
-info "公钥指纹（用于核对）：${KEY_FP}"
-hr
-
-if ! ask_yes_no "你是否已经成功保存了私钥（SFTP下载 / 文本复制 / base64 任一方式）？" "n"; then
-  warn "请先保存好私钥！脚本会暂停，保存完成后回到这里输入 y 继续"
-  read -r -p "     保存完成后按回车继续（输入 q 退出脚本，保留当前状态）: " CONT || true
-  [[ ${CONT:-} == "q" ]] && die "已退出。配置已写入但未重启，私钥仍在 ${KEY_PATH}；回滚：$BACKUP_DIR/restore.sh"
-fi
-
-# ---------------------------------------------------------------- 11. 汇总 + 重启
-step "加固结果汇总（请立即抄下来）"
-
-echo
-printf '%s\n' "${BOLD}${GRN}┌────────────────────────── 保存这些信息 ──────────────────────────┐${RST}"
-printf '  %-14s %s\n' "SSH 端口"      "${BOLD}${NEW_PORT}${RST}"
-printf '  %-14s %s\n' "登录用户"      "${TARGET_USER}"
-printf '  %-14s %s\n' "服务器地址"    "${SERVER_IP}"
-printf '  %-14s %s\n' "私钥口令"      "${BOLD}${YEL}${PASSPHRASE}${RST}"
-printf '  %-14s %s\n' "私钥本地文件名" "id_rsa_${HOSTSHORT}（服务器上原文件：${KEY_PATH}）"
-printf '  %-14s %s\n' "公钥指纹"      "${KEY_FP}"
-if [[ ${PWD_LOCKED:-0} -eq 1 ]]; then
-  printf '  %-14s %s\n' "密码通道" "已彻底禁用（系统口令已锁，仅私钥可登录）"
-else
-  printf '  %-14s %s\n' "密码通道" "SSH 已禁密码，系统口令仍在（未锁定）"
-fi
-if [[ ${BAN_ENABLED:-0} -eq 1 ]]; then
-  printf '  %-14s %s\n' "防爆破"  "${BAN_WINDOW_MIN} 分钟内失败 ${BAN_THRESHOLD} 次 → 封禁 ${BAN_TIME_MIN} 分钟（ssh-ban status）"
-else
-  printf '  %-14s %s\n' "防爆破"  "未启用"
-fi
-printf '  %-14s %s\n' "回滚脚本"      "${BACKUP_DIR}/restore.sh"
-printf '%s\n' "${BOLD}${GRN}└────────────────────────────────────────────────────────────────┘${RST}"
-echo
-printf '%s\n' "以后登录命令："
-hl "ssh -i ~/.ssh/id_rsa_${HOSTSHORT} -p ${NEW_PORT} ${TARGET_USER}@${SERVER_IP}"
-echo
-printf '%s\n' "可选：在本地 ~/.ssh/config 里加一段，之后直接 ssh ${HOSTSHORT}-hardened 即可"
-printf '%s\n' "  Host ${HOSTSHORT}-hardened"
-printf '%s\n' "      HostName ${SERVER_IP}"
-printf '%s\n' "      Port ${NEW_PORT}"
-printf '%s\n' "      User ${TARGET_USER}"
-printf '%s\n' "      IdentityFile ~/.ssh/id_rsa_${HOSTSHORT}"
-printf '%s\n' "      IdentitiesOnly yes"
-echo
-
-warn "重启后旧端口 ${OLD_PORT} 将不再监听，密码登录将彻底不可用"
-info "下面这一步只重启 SSH 服务（${SVC_NAME}），不是重启整台机器，不会影响机器上其它服务"
-info "也不会断开你当前这个 SSH 会话——重启后请「新开一个终端」用私钥登录验证，成功后再关掉当前会话"
-echo
-
-ask_yes_no "现在重启 SSH 服务（不是重启系统，当前会话不会断开）使配置生效？" "y" || die "已停止。配置已写入但未重启，执行 systemctl restart ${SVC_NAME} 即可生效；回滚用 $BACKUP_DIR/restore.sh"
-
-step "重启 SSH 服务（不是重启系统）并验证"
-cmd "systemctl restart ${SVC_NAME}"
-if [[ $SOCKET_ACTIVATED -eq 1 ]]; then
-  cmd "systemctl restart ${SOCKET_UNIT}"
-  systemctl restart "$SOCKET_UNIT" && ok "${SOCKET_UNIT} 已重启"
-else
-  systemctl restart "$SVC_NAME" 2>/dev/null || service "$SVC_NAME" restart || die "重启 ${SVC_NAME} 失败，请立即执行 $BACKUP_DIR/restore.sh"
-fi
-sleep 2
-
-STATE_UNIT="$SVC_NAME"
-[[ $SOCKET_ACTIVATED -eq 1 ]] && STATE_UNIT="$SOCKET_UNIT"
-SERVICE_STATE=$(systemctl is-active "$STATE_UNIT" 2>/dev/null || echo unknown)
-if [[ $SERVICE_STATE == "active" ]]; then
-  ok "${STATE_UNIT} 状态：active (running)"
-else
-  err "${STATE_UNIT} 状态：${SERVICE_STATE}，请立刻回滚：$BACKUP_DIR/restore.sh"
-fi
-
-info "当前 sshd 监听情况："
-ss -ltnp 2>/dev/null | grep -E 'sshd' | sed 's/^/       /' || warn "未看到 sshd 监听行（可能被 systemd socket 接管）"
-
-if ss -ltn 2>/dev/null | grep -qE ":${NEW_PORT}\b"; then
-  ok "新端口 ${NEW_PORT} 已在监听"
-  if ss -4 -ltn 2>/dev/null | grep -qE ":${NEW_PORT}\b"; then
-    ok "IPv4 已在 ${NEW_PORT} 监听（IPv4 客户端可连）"
-  else
-    err "只监听了 IPv6（[::]:${NEW_PORT}），IPv4 客户端会 Connection refused"
-    warn "常见原因：socket 单元 BindIPv6Only=ipv6-only + ListenStream 只写了裸端口"
-    warn "修复：在 ${SOCKET_UNIT}.d/override.conf 里显式写 ListenStream=0.0.0.0:${NEW_PORT}，再 daemon-reload + restart"
-  fi
-else
-  err "新端口 ${NEW_PORT} 未监听！请检查 journalctl -u ${SVC_NAME} -n 50；需要时执行回滚"
-fi
-if [[ $NEW_PORT == "$OLD_PORT" ]]; then
-  info "端口未变更（仍为 ${NEW_PORT}）"
-elif ss -ltn 2>/dev/null | grep -qE ":${OLD_PORT}\b"; then
-  warn "旧端口 ${OLD_PORT} 仍在监听（可能还有别的进程，或 socket 未生效）"
-else
-  ok "旧端口 ${OLD_PORT} 已关闭"
-fi
-
-# 重启后再做一次最终验证（对新端口、对真实服务）
-step "最终验证（重启后的真实服务）"
-FINAL_OUT=""
-FINAL_RC=0
-ASKPASS2=$(mktemp); PASSFILE2=$(mktemp)
-printf '#!/bin/sh\ncat "%s"\n' "$PASSFILE2" > "$ASKPASS2"; chmod 700 "$ASKPASS2"
-printf '%s\n' "$PASSPHRASE" > "$PASSFILE2"; chmod 600 "$PASSFILE2"
-FINAL_OK=0
-for _h in 127.0.0.1 ::1; do
-  FINAL_OUT=""; FINAL_RC=0
-  FINAL_OUT=$(SSH_ASKPASS="$ASKPASS2" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 setsid -w \
-    ssh -i "$KEY_PATH" -p "$NEW_PORT" \
-      -o IdentitiesOnly=yes -o PreferredAuthentications=publickey \
-      -o PasswordAuthentication=no -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 \
-      -o NumberOfPasswordPrompts=1 \
-      "$TARGET_USER@$_h" 'echo FINAL_OK; echo "logged_in_as=$(whoami)"' 2>&1) || FINAL_RC=$?
-  if [[ $FINAL_RC -eq 0 ]] && grep -q FINAL_OK <<<"$FINAL_OUT"; then
-    FINAL_OK=1
-    ok "最终验证通过（${_h} → ${NEW_PORT}，私钥+口令）"
-    printf '%s\n' "$FINAL_OUT" | sed 's/^/       /'
-    break
-  fi
-  warn "${_h} 验证失败（exit=${FINAL_RC}），换下一个地址重试"
-done
-rm -f "$ASKPASS2" "$PASSFILE2"
-if [[ $FINAL_OK -eq 0 ]]; then
-  err "最终验证失败（exit=${FINAL_RC}）："
-  printf '%s\n' "$FINAL_OUT" | sed 's/^/       /' >&2
-  warn "当前会话还开着，可先别关；排查：journalctl -u ${SVC_NAME} -n 80 / sshd -T；必要时回滚 $BACKUP_DIR/restore.sh"
 fi
 
 # ---------------------------------------------------------------- 12. 收尾
