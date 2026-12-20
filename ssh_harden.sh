@@ -1015,6 +1015,15 @@ warn "云服务器请额外确认「安全组 / 网络 ACL」已放通 ${NEW_POR
 # ---------------------------------------------------------------- 8. 私钥交付（先用旧端口保存并验证）
 step "把私钥交给你保存（请务必完成这一步）"
 
+if [[ $NEW_PORT != "$OLD_PORT" ]]; then
+  echo
+  printf '%s\n' "${BOLD}${RED}########################################################################${RST}"
+  printf '%s\n' "${BOLD}${RED}#  【注意】两次验证用的端口不同，别连错！${RST}"
+  printf '%s\n' "${BOLD}${RED}#    第 1 次（现在 · 保存私钥后）：旧端口 ${OLD_PORT}${RST}"
+  printf '%s\n' "${BOLD}${RED}#    第 2 次（重启 SSH 后）      ：新端口 ${NEW_PORT}（现在还没生效，先别用）${RST}"
+  printf '%s\n' "${BOLD}${RED}########################################################################${RST}"
+  echo
+fi
 info "这是密钥环节的收尾：先保存私钥，并立刻用【旧端口 ${OLD_PORT}】验证这把私钥能登录"
 warn "新端口 ${NEW_PORT} 还没生效（要等后面「重启 SSH 服务」），现在先不要用新端口测"
 echo
@@ -1082,7 +1091,7 @@ info "base64 副本：${PRIV_B64_FILE}"
 info "公钥指纹（用于核对）：${KEY_FP}"
 hr
 echo
-printf '%s\n' "${BOLD}${YEL}现在用【旧端口 ${OLD_PORT}】验证私钥能登录（在你自己的电脑新开终端执行）${RST}"
+printf '%s\n' "${BOLD}${YEL}【第 1 次验证 · 旧端口 ${OLD_PORT}】现在用旧端口验证私钥能登录（在你自己的电脑新开终端执行）${RST}"
 hl "ssh -i <本地私钥路径> -p ${OLD_PORT} ${TARGET_USER}@${SERVER_IP}"
 printf '%s\n' "     能登进去 = 密钥和账号没问题；新端口 ${NEW_PORT} 等重启后再测"
 echo
@@ -1353,7 +1362,12 @@ fi
 
 echo
 hr
-printf '%s\n' "${BOLD}${YEL}→ 现在轮到你验证新端口（在你自己的电脑新开一个终端执行）${RST}"
+if [[ $NEW_PORT != "$OLD_PORT" ]]; then
+  printf '%s\n' "${BOLD}${RED}########################################################################${RST}"
+  printf '%s\n' "${BOLD}${RED}#  【注意】第 2 次验证改用【新端口 ${NEW_PORT}】，不要再连旧端口 ${OLD_PORT}${RST}"
+  printf '%s\n' "${BOLD}${RED}########################################################################${RST}"
+fi
+printf '%s\n' "${BOLD}${YEL}【第 2 次验证 · 新端口 ${NEW_PORT}】现在轮到你验证新端口（在你自己的电脑新开一个终端执行）${RST}"
 hl "ssh -i <本地私钥路径> -p ${NEW_PORT} ${TARGET_USER}@${SERVER_IP}"
 info "能登进去后再关闭当前会话；如果 Connection refused/超时，先检查云安全组是否放行 ${NEW_PORT}/tcp"
 if ! ask_yes_no "已用【新端口 ${NEW_PORT} + 用户 ${TARGET_USER} + 私钥】从外部成功登录了吗？" "n"; then
